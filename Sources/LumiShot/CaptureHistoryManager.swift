@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ImageIO
 import LumiShotCore
 
 public struct CaptureHistoryEntry: Identifiable, Codable {
@@ -30,6 +31,7 @@ public final class CaptureHistoryManager {
     private let maxEntries = 20
     private let historyDir: URL
     private let indexFile: URL
+    private var thumbnailCache: [String: NSImage] = [:]
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -63,10 +65,11 @@ public final class CaptureHistoryManager {
         )
         entries.insert(entry, at: 0)
 
-        // Trim old items & remove files
+        // Trim old items & remove files + cached thumbs
         while entries.count > maxEntries {
             let removed = entries.removeLast()
             try? FileManager.default.removeItem(at: self.fileURL(for: removed))
+            evictCache(for: removed.id)
         }
 
         saveIndex()
@@ -84,21 +87,35 @@ public final class CaptureHistoryManager {
         return nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
 
+    /// Uses ImageIO hardware-accelerated thumbnail decoding + in-memory cache (avoids decoding full 4K PNGs!).
     public func loadThumbnail(for entry: CaptureHistoryEntry, maxSide: CGFloat = 140) -> NSImage? {
+        let key = "\(entry.id.uuidString)_\(Int(maxSide))"
+        if let cached = thumbnailCache[key] {
+            return cached
+        }
         let url = fileURL(for: entry)
-        guard let img = NSImage(contentsOf: url) else { return nil }
-        let ratio = min(maxSide / max(1, img.size.width), maxSide / max(1, img.size.height), 1.0)
-        let target = NSSize(width: max(24, img.size.width * ratio), height: max(24, img.size.height * ratio))
-        let thumb = NSImage(size: target)
-        thumb.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        img.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        thumb.unlockFocus()
-        return thumb
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxSide * 2)
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else {
+            return nil
+        }
+        let ratio = min(maxSide / max(1, CGFloat(cgThumb.width)), maxSide / max(1, CGFloat(cgThumb.height)), 1.0)
+        let targetSize = NSSize(
+            width: max(18, CGFloat(cgThumb.width) * ratio),
+            height: max(18, CGFloat(cgThumb.height) * ratio)
+        )
+        let nsImg = NSImage(cgImage: cgThumb, size: targetSize)
+        thumbnailCache[key] = nsImg
+        return nsImg
     }
 
     public func delete(entry: CaptureHistoryEntry) {
         try? FileManager.default.removeItem(at: fileURL(for: entry))
+        evictCache(for: entry.id)
         entries.removeAll(where: { $0.id == entry.id })
         saveIndex()
         NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
@@ -108,9 +125,15 @@ public final class CaptureHistoryManager {
         for e in entries {
             try? FileManager.default.removeItem(at: fileURL(for: e))
         }
+        thumbnailCache.removeAll()
         entries.removeAll()
         saveIndex()
         NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
+    }
+
+    private func evictCache(for id: UUID) {
+        let prefix = id.uuidString
+        thumbnailCache = thumbnailCache.filter { !$0.key.hasPrefix(prefix) }
     }
 
     private func loadFromDisk() {
@@ -163,6 +186,21 @@ public final class CaptureHistoryWindowController: NSWindowController {
             name: CaptureHistoryManager.historyDidChangeNotification,
             object: nil
         )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowWillClose),
+            name: NSWindow.willCloseNotification,
+            object: win
+        )
+    }
+
+    @objc private func handleWindowWillClose() {
+        // Release card NSImageViews when the history window is closed to keep idle memory minimal
+        for v in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
     }
 
     required init?(coder: NSCoder) {

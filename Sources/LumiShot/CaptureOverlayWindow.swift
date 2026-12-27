@@ -22,18 +22,34 @@ public final class CaptureOverlayWindow: NSPanel {
         self.acceptsMouseMovedEvents = true
         self.hidesOnDeactivate = false
 
+        let localBounds = CGRect(origin: .zero, size: snapshot.screen.frame.size)
+        let container = NSView(frame: localBounds)
+        container.wantsLayer = true
+
+        // GPU-backed frozen background layer (zero CPU redraw when mouse moves!)
+        let bgView = NSView(frame: localBounds)
+        bgView.wantsLayer = true
+        bgView.layer?.contents = snapshot.cgImage
+        bgView.layer?.contentsGravity = .resize
+        bgView.layer?.contentsScale = snapshot.backingScaleFactor
+        container.addSubview(bgView)
+
         let view = CaptureOverlayView(
-            frame: CGRect(origin: .zero, size: snapshot.screen.frame.size),
+            frame: localBounds,
             snapshot: snapshot,
             windows: windows,
             mode: mode,
             onComplete: onComplete
         )
-        self.contentView = view
+        container.addSubview(view)
+        self.contentView = container
+        self._overlayView = view
     }
 
+    private weak var _overlayView: CaptureOverlayView?
+
     public var overlayView: CaptureOverlayView? {
-        contentView as? CaptureOverlayView
+        _overlayView
     }
 }
 
@@ -94,7 +110,7 @@ public final class CaptureSessionCoordinator {
                     }
                     let primary = focusWindow ?? self.overlayWindows.first
                     primary?.makeKeyAndOrderFront(nil)
-                    if let view = primary?.contentView {
+                    if let view = primary?.overlayView {
                         primary?.makeFirstResponder(view)
                     }
                 }

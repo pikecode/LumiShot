@@ -352,6 +352,8 @@ public final class ScrollingCaptureController {
         pauseButton = nil
         isActive = false
         isCapturingFrame = false
+        // Immediately release large stitched RGBA buffers once capture completes or cancels
+        stitcher.reset()
     }
 }
 

@@ -178,6 +178,29 @@ do {
     let gifOK = VideoToGIFConverter.writeGIF(frames: [f1, f2], fps: 8, to: tmpGIF)
     let gifSize = (try? FileManager.default.attributesOfItem(atPath: tmpGIF.path)[.size] as? Int) ?? 0
     expect(gifOK && gifSize > 100, "GIF writer creates valid animated GIF (\(gifSize) bytes)")
+
+    // Zero-copy CGImagePixelReader: test both RGBA (big-endian) and BGRA (little-endian ScreenCaptureKit)
+    let rgbaImg = cgImageFromRGBA([12, 34, 56, 255, 200, 100, 50, 255], width: 2, height: 1)
+    let rgbaReader = CGImagePixelReader(cgImage: rgbaImg)
+    let p0 = rgbaReader.rgb(atX: 0, y: 0)
+    let p1 = rgbaReader.rgb(atX: 1, y: 0)
+    expect(p0?.r == 12 && p0?.g == 34 && p0?.b == 56, "Zero-copy PixelReader reads RGBA pixel 0 accurately")
+    expect(p1?.r == 200 && p1?.g == 100 && p1?.b == 50, "Zero-copy PixelReader reads RGBA pixel 1 accurately")
+
+    // BGRA little-endian (memory order B,G,R,A for R=210, G=90, B=45)
+    let bgraBytes: [UInt8] = [45, 90, 210, 255]
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let bgraData = Data(bgraBytes)
+    let bgraProvider = CGDataProvider(data: bgraData as CFData)!
+    let bgraImg = CGImage(
+        width: 1, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4,
+        space: cs,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+        provider: bgraProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+    )!
+    let bgraReader = CGImagePixelReader(cgImage: bgraImg)
+    let bp = bgraReader.rgb(atX: 0, y: 0)
+    expect(bp?.r == 210 && bp?.g == 90 && bp?.b == 45, "Zero-copy PixelReader reads ScreenCaptureKit BGRA little-endian accurately")
 }
 
 // 3. One-Click Beautify Renderer
