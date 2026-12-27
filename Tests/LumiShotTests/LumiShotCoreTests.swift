@@ -94,6 +94,14 @@ func makeSyntheticImageWithStickyBars(
     return cgImageFromRGBA(bytes, width: width, height: viewportHeight)
 }
 
+@main
+enum LumiShotSelfTestMain {
+    static func main() {
+        runAllTests()
+    }
+}
+
+func runAllTests() {
 print("Running LumiShotCore Self-Test Suite...")
 
 // 1. Default Capture Shortcut (Option + A)
@@ -198,3 +206,4 @@ do {
 
 print("\nSummary: \(passedCount) passed, \(failedCount) failed.")
 exit(failedCount == 0 ? 0 : 1)
+}

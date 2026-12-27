@@ -39,12 +39,12 @@ mkdir -p "$DIST_DIR"
 
 if [[ "$UNIVERSAL" == "true" ]]; then
   echo "==> Building $APP_NAME Universal Binary (arm64 + x86_64)..."
-  swift build -c release --arch arm64 --arch x86_64
+  swift build -c release --product "$APP_NAME" --arch arm64 --arch x86_64
   BIN_PATH="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/$APP_NAME"
   ARCH_SUFFIX="universal"
 else
   echo "==> Building $APP_NAME (native release)..."
-  swift build -c release
+  swift build -c release --product "$APP_NAME"
   BIN_PATH="$(swift build -c release --show-bin-path)/$APP_NAME"
   ARCH_SUFFIX="$(uname -m)"
 fi
