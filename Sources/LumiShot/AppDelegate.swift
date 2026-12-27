@@ -3,8 +3,9 @@ import AppKit
 import LumiShotCore
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private let statusMenu = NSMenu()
     private let captureCoordinator = CaptureSessionCoordinator()
     private var isRecording = false
 
@@ -18,29 +19,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         ScreenRecorderController.shared.onRecordingStateChanged = { [weak self] recording in
             self?.isRecording = recording
             self?.updateStatusBarIcon()
-            self?.rebuildMenu()
         }
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleShortcutsChanged),
-            name: AppSettingsStore.shortcutsDidChangeNotification,
-            object: nil
-        )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleHistoryChanged),
-            name: CaptureHistoryManager.historyDidChangeNotification,
-            object: nil
-        )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleLaunchAtLoginChanged),
-            name: LaunchAtLoginManager.statusDidChangeNotification,
-            object: nil
-        )
 
         let failed = GlobalHotkeyManager.shared.failedActions
         if !failed.isEmpty {
@@ -55,6 +34,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarIcon()
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
+        rebuildMenu()
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
         rebuildMenu()
     }
 
@@ -73,20 +58,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func handleShortcutsChanged() {
-        rebuildMenu()
-    }
-
-    @objc private func handleHistoryChanged() {
-        rebuildMenu()
-    }
-
-    @objc private func handleLaunchAtLoginChanged() {
-        rebuildMenu()
-    }
-
     private func rebuildMenu() {
-        let menu = NSMenu()
+        let menu = statusMenu
+        menu.removeAllItems()
         let store = AppSettingsStore.shared
 
         if isRecording {
@@ -109,65 +83,72 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return title
         }
 
+        // Core Capture Actions
         let capItem = NSMenuItem(title: label("区域 / 窗口截图", for: .capture), action: #selector(startScreenshot), keyEquivalent: "")
         capItem.target = self
         capItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
         menu.addItem(capItem)
 
-        let delay3Item = NSMenuItem(title: "延时 3 秒截图", action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
-        delay3Item.target = self
-        delay3Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
-        menu.addItem(delay3Item)
-
-        let delay5Item = NSMenuItem(title: "延时 5 秒截图", action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
-        delay5Item.target = self
-        delay5Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
-        menu.addItem(delay5Item)
+        let delayMenuItem = NSMenuItem(title: "延时截图", action: nil, keyEquivalent: "")
+        delayMenuItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        let delaySub = NSMenu()
+        let delay3 = NSMenuItem(title: "3 秒后截图", action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
+        delay3.target = self
+        delaySub.addItem(delay3)
+        let delay5 = NSMenuItem(title: "5 秒后截图", action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
+        delay5.target = self
+        delaySub.addItem(delay5)
+        delayMenuItem.submenu = delaySub
+        menu.addItem(delayMenuItem)
 
         let scrollItem = NSMenuItem(title: label("滚动长截图", for: .scrollingCapture), action: #selector(startScrollingCapture), keyEquivalent: "")
         scrollItem.target = self
         scrollItem.image = NSImage(systemSymbolName: "arrow.up.and.down.text.horizontal", accessibilityDescription: nil)
         menu.addItem(scrollItem)
 
-        let recRegionItem = NSMenuItem(title: label("区域录屏", for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
-        recRegionItem.target = self
-        recRegionItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
-        menu.addItem(recRegionItem)
-
-        let recFullItem = NSMenuItem(title: "全屏录屏", action: #selector(startFullscreenRecording), keyEquivalent: "")
-        recFullItem.target = self
-        recFullItem.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
-        menu.addItem(recFullItem)
+        let recMenuItem = NSMenuItem(title: "屏幕录制", action: nil, keyEquivalent: "")
+        recMenuItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
+        let recSub = NSMenu()
+        let recRegion = NSMenuItem(title: label("区域录屏", for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
+        recRegion.target = self
+        recSub.addItem(recRegion)
+        let recFull = NSMenuItem(title: "全屏录屏", action: #selector(startFullscreenRecording), keyEquivalent: "")
+        recFull.target = self
+        recSub.addItem(recFull)
+        recMenuItem.submenu = recSub
+        menu.addItem(recMenuItem)
 
         menu.addItem(.separator())
 
-        let ocrItem = NSMenuItem(title: label("截图 OCR 文字识别", for: .quickOCR), action: #selector(startQuickOCR), keyEquivalent: "")
+        // Quick Tools
+        let ocrItem = NSMenuItem(title: label("OCR 文字识别", for: .quickOCR), action: #selector(startQuickOCR), keyEquivalent: "")
         ocrItem.target = self
         ocrItem.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
         menu.addItem(ocrItem)
 
-        let pinClipItem = NSMenuItem(title: label("从剪贴板贴图", for: .pinClipboard), action: #selector(pinFromClipboard), keyEquivalent: "")
+        let pinClipItem = NSMenuItem(title: label("剪贴板贴图", for: .pinClipboard), action: #selector(pinFromClipboard), keyEquivalent: "")
         pinClipItem.target = self
         pinClipItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
         menu.addItem(pinClipItem)
 
-        let beautifyClipItem = NSMenuItem(title: "美化剪贴板图片...", action: #selector(beautifyFromClipboard), keyEquivalent: "")
+        let beautifyClipItem = NSMenuItem(title: "剪贴板美化...", action: #selector(beautifyFromClipboard), keyEquivalent: "")
         beautifyClipItem.target = self
         beautifyClipItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         menu.addItem(beautifyClipItem)
 
-        let closePinsItem = NSMenuItem(title: "关闭所有贴图", action: #selector(closeAllPins), keyEquivalent: "")
-        closePinsItem.target = self
-        menu.addItem(closePinsItem)
-
-        menu.addItem(.separator())
+        let activePins = PinWindowManager.shared.activeCount
+        if activePins > 0 {
+            let closePinsItem = NSMenuItem(title: "关闭所有贴图 (\(activePins))", action: #selector(closeAllPins), keyEquivalent: "")
+            closePinsItem.target = self
+            menu.addItem(closePinsItem)
+        }
 
         // Recent Captures History Submenu
         let historyEntries = CaptureHistoryManager.shared.entries
-        let historyMenuItem = NSMenuItem(title: "最近截图历史 (\(historyEntries.count))", action: nil, keyEquivalent: "")
+        let historyMenuItem = NSMenuItem(title: "最近截图 (\(historyEntries.count))", action: nil, keyEquivalent: "")
         historyMenuItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
         let historySubmenu = NSMenu()
-        let openHistWindow = NSMenuItem(title: "打开截图历史管理窗口...", action: #selector(openHistoryWindow), keyEquivalent: "h")
+        let openHistWindow = NSMenuItem(title: "打开截图历史管理...", action: #selector(openHistoryWindow), keyEquivalent: "h")
         openHistWindow.target = self
         historySubmenu.addItem(openHistWindow)
         if !historyEntries.isEmpty {
@@ -191,32 +172,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let launchItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        launchItem.target = self
-        launchItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
-        menu.addItem(launchItem)
-
-        let settingsItem = NSMenuItem(title: "设置与快捷键...", action: #selector(openSettings), keyEquivalent: ",")
+        // Unified Settings (Launch at Login, Save Dir, Shortcuts, Recording, Permissions, Updates)
+        let settingsItem = NSMenuItem(title: "偏好设置...", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(settingsItem)
 
-        let openSaveDirItem = NSMenuItem(title: "打开默认保存目录", action: #selector(openSaveDirectory), keyEquivalent: "")
-        openSaveDirItem.target = self
-        menu.addItem(openSaveDirItem)
-
-        let updateItem = NSMenuItem(title: "检查更新...", action: #selector(checkForUpdates), keyEquivalent: "")
-        updateItem.target = self
-        updateItem.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
-        menu.addItem(updateItem)
-
-        menu.addItem(.separator())
-
         let quitItem = NSMenuItem(title: "退出 LumiShot", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
     private func setupHotkeys() {
@@ -303,10 +267,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc public func checkForUpdates() {
-        UpdateChecker.shared.checkForUpdates(silentIfLatest: false)
-    }
-
     @objc public func closeAllPins() {
         PinWindowManager.shared.closeAll()
     }
@@ -319,22 +279,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         ScreenRecorderController.shared.togglePause()
     }
 
-    @objc public func toggleLaunchAtLogin() {
-        let nextState = !LaunchAtLoginManager.isEnabled
-        if let err = LaunchAtLoginManager.setEnabled(nextState) {
-            FloatingHUDToast.show("设置开机自启动失败：\(err.localizedDescription)", icon: "xmark.circle")
-        } else {
-            FloatingHUDToast.show(nextState ? "已开启开机自动启动" : "已取消开机自动启动")
-        }
-    }
-
     @objc public func openSettings() {
         SettingsWindowController.shared.show()
-    }
-
-    @objc public func openSaveDirectory() {
-        let url = URL(fileURLWithPath: AppSettingsStore.shared.saveDirectoryPath, isDirectory: true)
-        NSWorkspace.shared.open(url)
     }
 
     @objc public func quitApp() {

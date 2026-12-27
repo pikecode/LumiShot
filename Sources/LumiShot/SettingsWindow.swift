@@ -230,8 +230,18 @@ public final class SettingsWindowController: NSWindowController {
         dirSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         dirRow.addArrangedSubview(dirSpacer)
 
+        let openDirBtn = ActionButton()
+        openDirBtn.title = "打开"
+        openDirBtn.bezelStyle = .rounded
+        openDirBtn.controlSize = .small
+        openDirBtn.onClick = { [weak self] in
+            guard let path = self?.settings.saveDirectoryPath else { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        dirRow.addArrangedSubview(openDirBtn)
+
         let chooseBtn = ActionButton()
-        chooseBtn.title = "选择目录..."
+        chooseBtn.title = "更改..."
         chooseBtn.bezelStyle = .rounded
         chooseBtn.controlSize = .small
         chooseBtn.onClick = { [weak self] in
