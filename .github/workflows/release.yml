@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -21,13 +21,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Print toolchain info
+        run: |
+          swift --version
+          xcodebuild -version || true
+          xcrun --show-sdk-version || true
+
       - name: Run core self-tests
         run: swift run LumiShotSelfTest
 
       - name: Build Universal App & DMG
         run: |
+          set -o pipefail
           chmod +x scripts/bundle.sh scripts/generate_icon.swift
-          ./scripts/bundle.sh --universal --dmg
+          if ! ./scripts/bundle.sh --universal --dmg 2>&1 | tee /tmp/bundle.log; then
+            grep -E "error:|Error:|fatal|failed|No such|not found" /tmp/bundle.log | tail -n 15 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 10 /tmp/bundle.log | while IFS= read -r line; do
+              echo "::warning::$line"
+            done
+            exit 1
+          fi
           ls -lh dist/
 
       - name: Publish GitHub Release
