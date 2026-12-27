@@ -72,10 +72,21 @@ public final class SettingsWindowController: NSWindowController {
             name: GlobalHotkeyManager.statusDidChangeNotification,
             object: nil
         )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLaunchAtLoginChanged),
+            name: LaunchAtLoginManager.statusDidChangeNotification,
+            object: nil
+        )
     }
 
     @objc private func handleHotkeyStatusChanged() {
         refreshShortcutsUI()
+    }
+
+    @objc private func handleLaunchAtLoginChanged() {
+        refreshGeneralUI()
     }
 
     required init?(coder: NSCoder) {
@@ -112,7 +123,7 @@ public final class SettingsWindowController: NSWindowController {
         tabView.addTabViewItem(t1)
 
         let t2 = NSTabViewItem(identifier: "general")
-        t2.label = "截图与保存"
+        t2.label = "通用与保存"
         t2.view = buildGeneralTab()
         tabView.addTabViewItem(t2)
 
@@ -289,6 +300,39 @@ public final class SettingsWindowController: NSWindowController {
         container.addSubview(stack)
         pinEdges(stack, to: container)
 
+        // Launch at Login (top & prominent)
+        let launchRow = NSStackView()
+        launchRow.orientation = .horizontal
+        launchRow.spacing = 10
+        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "开机登录时自动启动 LumiShot", target: self, action: #selector(launchAtLoginToggled))
+        launchRow.addArrangedSubview(launchAtLoginCheckbox)
+
+        launchStatusLabel = NSTextField(labelWithString: "")
+        launchStatusLabel.font = NSFont.systemFont(ofSize: 11.5)
+        launchStatusLabel.textColor = .secondaryLabelColor
+        launchRow.addArrangedSubview(launchStatusLabel)
+
+        let spacerLaunch = NSView()
+        spacerLaunch.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        launchRow.addArrangedSubview(spacerLaunch)
+
+        let loginSettingsBtn = ActionButton()
+        loginSettingsBtn.title = "系统登录项..."
+        loginSettingsBtn.bezelStyle = .rounded
+        loginSettingsBtn.controlSize = .small
+        loginSettingsBtn.onClick = {
+            LaunchAtLoginManager.openLoginItemsSettings()
+        }
+        launchRow.addArrangedSubview(loginSettingsBtn)
+
+        stack.addArrangedSubview(launchRow)
+        launchRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+
+        let topSep = NSBox()
+        topSep.boxType = .separator
+        stack.addArrangedSubview(topSep)
+        topSep.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+
         // Save directory row
         let dirRow = NSStackView()
         dirRow.orientation = .horizontal
@@ -342,19 +386,6 @@ public final class SettingsWindowController: NSWindowController {
         // Sound checkbox
         soundCheckbox = NSButton(checkboxWithTitle: "截图复制或保存时播放提示音", target: self, action: #selector(soundToggled))
         stack.addArrangedSubview(soundCheckbox)
-
-        // Launch at Login
-        let launchRow = NSStackView()
-        launchRow.orientation = .horizontal
-        launchRow.spacing = 10
-        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "开机登录时自动启动 LumiShot", target: self, action: #selector(launchAtLoginToggled))
-        launchRow.addArrangedSubview(launchAtLoginCheckbox)
-
-        launchStatusLabel = NSTextField(labelWithString: "")
-        launchStatusLabel.font = NSFont.systemFont(ofSize: 11.5)
-        launchStatusLabel.textColor = .secondaryLabelColor
-        launchRow.addArrangedSubview(launchStatusLabel)
-        stack.addArrangedSubview(launchRow)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .vertical)

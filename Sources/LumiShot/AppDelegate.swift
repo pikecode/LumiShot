@@ -35,6 +35,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLaunchAtLoginChanged),
+            name: LaunchAtLoginManager.statusDidChangeNotification,
+            object: nil
+        )
+
         let failed = GlobalHotkeyManager.shared.failedActions
         if !failed.isEmpty {
             let names = failed.compactMap { AppSettingsStore.shared.combo(for: $0)?.displayString }.sorted().joined(separator: "、")
@@ -71,6 +78,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleHistoryChanged() {
+        rebuildMenu()
+    }
+
+    @objc private func handleLaunchAtLoginChanged() {
         rebuildMenu()
     }
 
@@ -179,6 +190,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(historyMenuItem)
 
         menu.addItem(.separator())
+
+        let launchItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchItem.target = self
+        launchItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        menu.addItem(launchItem)
 
         let settingsItem = NSMenuItem(title: "设置与快捷键...", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -301,6 +317,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc public func togglePauseRecordingAction() {
         ScreenRecorderController.shared.togglePause()
+    }
+
+    @objc public func toggleLaunchAtLogin() {
+        let nextState = !LaunchAtLoginManager.isEnabled
+        if let err = LaunchAtLoginManager.setEnabled(nextState) {
+            FloatingHUDToast.show("设置开机自启动失败：\(err.localizedDescription)", icon: "xmark.circle")
+        } else {
+            FloatingHUDToast.show(nextState ? "已开启开机自动启动" : "已取消开机自动启动")
+        }
     }
 
     @objc public func openSettings() {
