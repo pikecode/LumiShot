@@ -121,13 +121,19 @@ public final class ScreenRecorderController: NSObject {
         let screenFrame = screen.frame
         let scale = screen.backingScaleFactor
 
-        // Show border & HUD before building SCContentFilter so we can cleanly exclude our own windows
+        // Show border & HUD before building SCContentFilter so we can cleanly exclude ONLY our control chrome
+        // (leaving RecordingOverlayEffects click ripples & keystroke pills visible in the recording!)
         if !isFullscreen && borderWindow == nil {
             let border = RegionBorderWindow(targetAppKitRect: regionAppKitRect, borderColor: .systemRed)
             border.orderFrontRegardless()
             borderWindow = border
         }
         buildAndShowHUD(near: regionAppKitRect, format: currentFormat, fps: settings.recordingFPS, hasAudio: settings.recordSystemAudio && currentFormat == .mp4)
+
+        var chromeWindowIDs = Set<CGWindowID>()
+        if let wid = borderWindow?.windowNumber, wid > 0 { chromeWindowIDs.insert(CGWindowID(wid)) }
+        if let wid = hudPanel?.windowNumber, wid > 0 { chromeWindowIDs.insert(CGWindowID(wid)) }
+        let excludedIDsSnapshot = chromeWindowIDs
 
         Task {
             do {
@@ -136,8 +142,7 @@ public final class ScreenRecorderController: NSObject {
                     throw NSError(domain: "LumiShot", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到目标显示器"])
                 }
 
-                let ownPID = ProcessInfo.processInfo.processIdentifier
-                let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
+                let excluded = content.windows.filter { excludedIDsSnapshot.contains($0.windowID) }
                 let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
 
                 // Compute display-local sourceRect (top-left origin, in points)
@@ -218,6 +223,13 @@ public final class ScreenRecorderController: NSObject {
                     self.lastTickDate = Date()
                     self.onRecordingStateChanged?(true)
                     self.startDurationTimer()
+                    if settings.showClicksInRecording || settings.showKeystrokesInRecording {
+                        RecordingOverlayEffects.shared.start(
+                            in: regionAppKitRect,
+                            showClicks: settings.showClicksInRecording,
+                            showKeystrokes: settings.showKeystrokesInRecording
+                        )
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -415,6 +427,7 @@ public final class ScreenRecorderController: NSObject {
     }
 
     private func cleanupUI() {
+        RecordingOverlayEffects.shared.stop()
         countdownPanel?.cancel()
         countdownPanel = nil
         borderWindow?.orderOut(nil)
@@ -532,9 +545,12 @@ private final class RecordingCountdownPanel: NSPanel {
 private final class RecordingResultFloatingPanel: NSPanel {
     private static var activePanel: RecordingResultFloatingPanel?
 
-    private let fileURL: URL
+    private var fileURL: URL
     private var dismissTimer: Timer?
     private var isMouseHovering = false
+    private var infoLabel: NSTextField?
+    private var dragThumbView: DraggableFileThumbView?
+    private var convertGIFButton: ActionButton?
 
     static func present(fileURL: URL) {
         activePanel?.closeNow()
@@ -545,8 +561,8 @@ private final class RecordingResultFloatingPanel: NSPanel {
 
     private init(fileURL: URL) {
         self.fileURL = fileURL
-        let w: CGFloat = 292
-        let h: CGFloat = 198
+        let w: CGFloat = 316
+        let h: CGFloat = 202
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = NSRect(x: sf.maxX - w - 18, y: sf.minY + 18, width: w, height: h)
@@ -603,24 +619,25 @@ private final class RecordingResultFloatingPanel: NSPanel {
         dragView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             dragView.heightAnchor.constraint(equalToConstant: 112),
-            dragView.widthAnchor.constraint(equalToConstant: 272)
+            dragView.widthAnchor.constraint(equalToConstant: 296)
         ])
+        dragThumbView = dragView
         stack.addArrangedSubview(dragView)
 
         // File info
-        let fileSizeMB = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024 * 1024)
-        let infoLabel = NSTextField(labelWithString: "\(fileURL.lastPathComponent)  (\(String(format: "%.1f", max(0.1, fileSizeMB))) MB)")
-        infoLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        infoLabel.textColor = .white
-        infoLabel.lineBreakMode = .byTruncatingMiddle
-        stack.addArrangedSubview(infoLabel)
+        let lbl = NSTextField(labelWithString: formattedFileInfo(for: fileURL))
+        lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        lbl.textColor = .white
+        lbl.lineBreakMode = .byTruncatingMiddle
+        infoLabel = lbl
+        stack.addArrangedSubview(lbl)
 
         // Action row
         let row = NSStackView()
         row.orientation = .horizontal
         row.spacing = 6
 
-        let dragTip = NSTextField(labelWithString: "按住缩略图可拖走")
+        let dragTip = NSTextField(labelWithString: "可拖走")
         dragTip.font = NSFont.systemFont(ofSize: 10.5)
         dragTip.textColor = NSColor.white.withAlphaComponent(0.65)
         row.addArrangedSubview(dragTip)
@@ -628,6 +645,14 @@ private final class RecordingResultFloatingPanel: NSPanel {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         row.addArrangedSubview(spacer)
+
+        if fileURL.pathExtension.lowercased() == "mp4" {
+            let gifBtn = makeMiniBtn("转 GIF", tint: NSColor.systemBlue.withAlphaComponent(0.75)) { [weak self] in
+                self?.convertCurrentMP4ToGIF()
+            }
+            convertGIFButton = gifBtn
+            row.addArrangedSubview(gifBtn)
+        }
 
         let playBtn = makeMiniBtn("播放") { [weak self] in
             if let u = self?.fileURL { NSWorkspace.shared.open(u) }
@@ -645,24 +670,58 @@ private final class RecordingResultFloatingPanel: NSPanel {
         row.addArrangedSubview(closeBtn)
 
         stack.addArrangedSubview(row)
-        row.widthAnchor.constraint(equalToConstant: 272).isActive = true
+        row.widthAnchor.constraint(equalToConstant: 296).isActive = true
 
         contentView = bg
     }
 
-    private func makeMiniBtn(_ title: String, action: @escaping () -> Void) -> NSButton {
+    private func formattedFileInfo(for url: URL) -> String {
+        let fileSizeMB = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024 * 1024)
+        return "\(url.lastPathComponent)  (\(String(format: "%.1f", max(0.1, fileSizeMB))) MB)"
+    }
+
+    private func convertCurrentMP4ToGIF() {
+        let srcURL = fileURL
+        dismissTimer?.invalidate()
+        convertGIFButton?.title = "转换中..."
+        convertGIFButton?.isEnabled = false
+
+        Task {
+            do {
+                let gifURL = try await VideoToGIFConverter.convert(mp4URL: srcURL, fps: 10, maxWidth: 960)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.fileURL = gifURL
+                    self.infoLabel?.stringValue = self.formattedFileInfo(for: gifURL)
+                    self.dragThumbView?.updateFile(url: gifURL, image: self.generateThumbnail(for: gifURL))
+                    self.convertGIFButton?.title = "已转 GIF ✓"
+                    self.convertGIFButton?.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.8).cgColor
+                    FloatingHUDToast.show("GIF 已生成，可直接拖走：\(gifURL.lastPathComponent)")
+                    self.scheduleDismiss(after: 12.0)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.convertGIFButton?.title = "转 GIF"
+                    self?.convertGIFButton?.isEnabled = true
+                    FloatingHUDToast.show("转换 GIF 失败：\(error.localizedDescription)", icon: "xmark.circle")
+                }
+            }
+        }
+    }
+
+    private func makeMiniBtn(_ title: String, tint: NSColor? = nil, action: @escaping () -> Void) -> ActionButton {
         let b = ActionButton()
         b.title = title
         b.isBordered = false
         b.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         b.contentTintColor = .white
         b.wantsLayer = true
-        b.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        b.layer?.backgroundColor = (tint ?? NSColor.white.withAlphaComponent(0.16)).cgColor
         b.layer?.cornerRadius = 5
         b.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             b.heightAnchor.constraint(equalToConstant: 22),
-            b.widthAnchor.constraint(greaterThanOrEqualToConstant: title == "✕" ? 24 : 44)
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant: title == "✕" ? 24 : 46)
         ])
         b.onClick = action
         return b
@@ -729,8 +788,8 @@ private final class HoverTrackingEffectView: NSVisualEffectView {
 }
 
 private final class DraggableFileThumbView: NSView, NSDraggingSource {
-    private let fileURL: URL
-    private let image: NSImage
+    private var fileURL: URL
+    private var image: NSImage
 
     init(fileURL: URL, image: NSImage) {
         self.fileURL = fileURL
@@ -740,6 +799,12 @@ private final class DraggableFileThumbView: NSView, NSDraggingSource {
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+    }
+
+    func updateFile(url: URL, image: NSImage) {
+        self.fileURL = url
+        self.image = image
+        needsDisplay = true
     }
 
     required init?(coder: NSCoder) {

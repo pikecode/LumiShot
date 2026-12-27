@@ -8,7 +8,7 @@ public final class UpdateChecker {
     public static let shared = UpdateChecker()
 
     public static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0"
     }()
 
     private let releasesAPIURL = URL(string: "https://api.github.com/repos/pikecode/LumiShot/releases/latest")!

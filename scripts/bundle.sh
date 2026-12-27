@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="LumiShot"
-APP_VERSION="1.1.0"
+APP_VERSION="1.2.0"
 BUNDLE_ID="com.pikecode.LumiShot"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
@@ -150,7 +150,9 @@ TXT
     fi
   done
   rm -rf "$DMG_STAGE"
+  shasum -a 256 "$DMG_PATH" | awk '{print $1 "  " "'"$(basename "$DMG_PATH")"'"}' > "${DMG_PATH}.sha256"
   echo "==> DMG ready: $DMG_PATH"
+  echo "==> SHA256 ready: ${DMG_PATH}.sha256"
 fi
 
 if [[ "$INSTALL_APP" == "true" ]]; then

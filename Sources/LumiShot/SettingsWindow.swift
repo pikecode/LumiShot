@@ -18,6 +18,7 @@ public final class SettingsWindowController: NSWindowController {
     private var recordingAction: ShortcutAction?
     private var keyMonitor: Any?
     private var shortcutButtons: [ShortcutAction: NSButton] = [:]
+    private var conflictLabels: [ShortcutAction: NSTextField] = [:]
 
     // General UI controls
     private var saveDirLabel: NSTextField!
@@ -33,6 +34,8 @@ public final class SettingsWindowController: NSWindowController {
     private var sysAudioCheckbox: NSButton!
     private var micCheckbox: NSButton!
     private var cursorCheckbox: NSButton!
+    private var clickRippleCheckbox: NSButton!
+    private var keystrokeCheckbox: NSButton!
 
     // Permissions UI labels & buttons
     private var screenPermLabel: NSTextField!
@@ -62,6 +65,17 @@ public final class SettingsWindowController: NSWindowController {
             name: NSWindow.willCloseNotification,
             object: win
         )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleHotkeyStatusChanged),
+            name: GlobalHotkeyManager.statusDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleHotkeyStatusChanged() {
+        refreshShortcutsUI()
     }
 
     required init?(coder: NSCoder) {
@@ -144,6 +158,13 @@ public final class SettingsWindowController: NSWindowController {
             let titleLabel = NSTextField(labelWithString: action.title)
             titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
             rowStack.addArrangedSubview(titleLabel)
+
+            let conflictLbl = NSTextField(labelWithString: "⚠️ 已被占用")
+            conflictLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            conflictLbl.textColor = .systemRed
+            conflictLbl.isHidden = true
+            conflictLabels[action] = conflictLbl
+            rowStack.addArrangedSubview(conflictLbl)
 
             let spacer = NSView()
             spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -243,6 +264,7 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     private func refreshShortcutsUI() {
+        let failed = GlobalHotkeyManager.shared.failedActions
         for action in ShortcutAction.allCases {
             guard let btn = shortcutButtons[action] else { continue }
             if recordingAction == action {
@@ -250,6 +272,7 @@ public final class SettingsWindowController: NSWindowController {
             } else {
                 btn.title = settings.combo(for: action)?.displayString ?? "未设置"
             }
+            conflictLabels[action]?.isHidden = !failed.contains(action)
         }
     }
 
@@ -429,6 +452,12 @@ public final class SettingsWindowController: NSWindowController {
         cursorCheckbox = NSButton(checkboxWithTitle: "在录屏画面中显示鼠标光标", target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(cursorCheckbox)
 
+        clickRippleCheckbox = NSButton(checkboxWithTitle: "录屏时显示鼠标点击高亮涟漪（左键青蓝 / 右键橙色）", target: self, action: #selector(recordingCheckboxesChanged))
+        stack.addArrangedSubview(clickRippleCheckbox)
+
+        keystrokeCheckbox = NSButton(checkboxWithTitle: "录屏时显示快捷键按键提示（如 ⌘C、⌥A，需辅助功能权限）", target: self, action: #selector(keystrokeCheckboxToggled))
+        stack.addArrangedSubview(keystrokeCheckbox)
+
         let gifTip = NSTextField(labelWithString: "提示：选择 GIF 动图模式时，自动以 12 FPS 优化分辨率导出，不包含音轨。")
         gifTip.font = NSFont.systemFont(ofSize: 11.5)
         gifTip.textColor = .secondaryLabelColor
@@ -462,6 +491,23 @@ public final class SettingsWindowController: NSWindowController {
         settings.recordSystemAudio = (sysAudioCheckbox.state == .on)
         settings.recordMicrophone = (micCheckbox.state == .on)
         settings.showCursorInRecording = (cursorCheckbox.state == .on)
+        settings.showClicksInRecording = (clickRippleCheckbox.state == .on)
+    }
+
+    @objc private func keystrokeCheckboxToggled() {
+        let enable = (keystrokeCheckbox.state == .on)
+        if enable && !PermissionManager.hasAccessibilityPermission {
+            let alert = NSAlert()
+            alert.messageText = "按键提示需要“辅助功能”权限"
+            alert.informativeText = "为了在录屏时捕获并显示组合快捷键（仅显示组合键与功能键，不记录普通文本输入），请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "仍然开启")
+            if alert.runModal() == .alertFirstButtonReturn {
+                PermissionManager.requestAccessibilityPermission()
+                PermissionManager.openAccessibilitySettings()
+            }
+        }
+        settings.showKeystrokesInRecording = enable
     }
 
     private func refreshRecordingUI() {
@@ -480,6 +526,8 @@ public final class SettingsWindowController: NSWindowController {
         sysAudioCheckbox.state = settings.recordSystemAudio ? .on : .off
         micCheckbox.state = settings.recordMicrophone ? .on : .off
         cursorCheckbox.state = settings.showCursorInRecording ? .on : .off
+        clickRippleCheckbox.state = settings.showClicksInRecording ? .on : .off
+        keystrokeCheckbox.state = settings.showKeystrokesInRecording ? .on : .off
     }
 
     // MARK: - Tab 4: Permissions & About

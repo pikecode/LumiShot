@@ -6,8 +6,10 @@ import LumiShotCore
 /// Works across all applications without requiring Accessibility permission.
 public final class GlobalHotkeyManager {
     public static let shared = GlobalHotkeyManager()
+    public static let statusDidChangeNotification = Notification.Name("LumiShotHotkeyStatusDidChange")
 
     public var onActionTriggered: ((ShortcutAction) -> Void)?
+    public private(set) var failedActions: Set<ShortcutAction> = []
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [ShortcutAction: EventHotKeyRef] = [:]
@@ -41,6 +43,7 @@ public final class GlobalHotkeyManager {
 
     public func reloadFromSettings() {
         unregisterAll()
+        failedActions.removeAll()
         guard !isSuspended else { return }
 
         let store = AppSettingsStore.shared
@@ -48,6 +51,7 @@ public final class GlobalHotkeyManager {
             guard let combo = store.combo(for: action) else { continue }
             register(combo: combo, for: action)
         }
+        NotificationCenter.default.post(name: Self.statusDidChangeNotification, object: nil)
     }
 
     public func suspend() {
@@ -73,6 +77,8 @@ public final class GlobalHotkeyManager {
         )
         if status == noErr, let ref = ref {
             hotKeyRefs[action] = ref
+        } else {
+            failedActions.insert(action)
         }
     }
 

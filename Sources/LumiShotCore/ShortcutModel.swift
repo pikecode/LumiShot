@@ -196,6 +196,14 @@ public final class AppSettingsStore: ObservableObject {
         didSet { defaults.set(recordingCountdown, forKey: "lumishot.recordingCountdown") }
     }
 
+    @Published public var showClicksInRecording: Bool {
+        didSet { defaults.set(showClicksInRecording, forKey: "lumishot.showClicksInRecording") }
+    }
+
+    @Published public var showKeystrokesInRecording: Bool {
+        didSet { defaults.set(showKeystrokesInRecording, forKey: "lumishot.showKeystrokesInRecording") }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -245,6 +253,9 @@ public final class AppSettingsStore: ObservableObject {
         } else {
             self.recordingCountdown = defaults.bool(forKey: "lumishot.recordingCountdown")
         }
+
+        self.showClicksInRecording = defaults.bool(forKey: "lumishot.showClicksInRecording")
+        self.showKeystrokesInRecording = defaults.bool(forKey: "lumishot.showKeystrokesInRecording")
 
         // Load shortcuts
         var loaded: [ShortcutAction: KeyCombo] = [:]

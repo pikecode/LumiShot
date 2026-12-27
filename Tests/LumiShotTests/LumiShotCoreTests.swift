@@ -151,6 +151,33 @@ do {
 
     let rendered = AnnotationRenderer.renderFinalImage(baseImage: base, selectionSize: CGSize(width: 240, height: 150), annotations: items)
     expect(rendered != nil && rendered?.width == 240 && rendered?.height == 150, "Annotation + mosaic + blur + text badge renders exact output size")
+
+    // Handle hit-test & endpoint resizing + rectangular blur mask
+    let arrowHandle = AnnotationRenderer.hitTestHandle(point: arrow.endPoint, item: arrow)
+    expect(arrowHandle == .end, "Arrow endpoint handle detected accurately")
+    AnnotationRenderer.applyHandleDrag(item: &arrow, handle: .end, to: CGPoint(x: 190, y: 120))
+    expect(arrow.endPoint == CGPoint(x: 190, y: 120), "Arrow endpoint drag updates endPoint")
+
+    var rectBlur = AnnotationItem(tool: .blur, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 100, y: 80), isRectangularMask: true)
+    expect(AnnotationRenderer.handles(for: rectBlur).count == 4, "Rectangular blur mask exposes 4 corner handles")
+    expect(AnnotationRenderer.hitTest(point: CGPoint(x: 50, y: 50), item: rectBlur), "HitTest detects interior of rectangular mask")
+    AnnotationRenderer.applyHandleDrag(item: &rectBlur, handle: .topRight, to: CGPoint(x: 150, y: 110))
+    expect(rectBlur.endPoint == CGPoint(x: 150, y: 110), "Corner handle drag resizes rectangular mask")
+}
+
+// 2b. Vertical Image Cropper + GIF Writer
+do {
+    let tall = makeSyntheticImage(width: 200, height: 400, yOffset: 0)
+    let trimmed = ImageCropper.cropVertical(image: tall, trimTopRatio: 0.1, trimBottomRatio: 0.15)
+    expect(trimmed != nil && trimmed?.width == 200 && trimmed?.height == 300, "Vertical cropper trims 10% top and 15% bottom to exact 300px height")
+
+    let tmpGIF = FileManager.default.temporaryDirectory.appendingPathComponent("lumishot_test_\(UUID().uuidString).gif")
+    defer { try? FileManager.default.removeItem(at: tmpGIF) }
+    let f1 = makeSyntheticImage(width: 100, height: 80, yOffset: 0)
+    let f2 = makeSyntheticImage(width: 100, height: 80, yOffset: 40)
+    let gifOK = VideoToGIFConverter.writeGIF(frames: [f1, f2], fps: 8, to: tmpGIF)
+    let gifSize = (try? FileManager.default.attributesOfItem(atPath: tmpGIF.path)[.size] as? Int) ?? 0
+    expect(gifOK && gifSize > 100, "GIF writer creates valid animated GIF (\(gifSize) bytes)")
 }
 
 // 3. One-Click Beautify Renderer

@@ -99,6 +99,7 @@ public struct AnnotationItem: Identifiable, Equatable {
     public var counterNumber: Int
     public var mosaicBlockSize: CGFloat
     public var hasTextBackground: Bool
+    public var isRectangularMask: Bool
 
     public init(
         id: UUID = UUID(),
@@ -112,7 +113,8 @@ public struct AnnotationItem: Identifiable, Equatable {
         color: RGBAColor = .red,
         counterNumber: Int = 1,
         mosaicBlockSize: CGFloat = 10,
-        hasTextBackground: Bool = false
+        hasTextBackground: Bool = false,
+        isRectangularMask: Bool = false
     ) {
         self.id = id
         self.tool = tool
@@ -126,6 +128,7 @@ public struct AnnotationItem: Identifiable, Equatable {
         self.counterNumber = counterNumber
         self.mosaicBlockSize = mosaicBlockSize
         self.hasTextBackground = hasTextBackground
+        self.isRectangularMask = isRectangularMask
     }
 
     public mutating func translate(dx: CGFloat, dy: CGFloat) {
@@ -138,6 +141,15 @@ public struct AnnotationItem: Identifiable, Equatable {
             points[i].y += dy
         }
     }
+}
+
+public enum AnnotationHandle: Equatable {
+    case start
+    case end
+    case topLeft
+    case topRight
+    case bottomLeft
+    case bottomRight
 }
 
 public enum AnnotationRenderer {
@@ -223,7 +235,7 @@ public enum AnnotationRenderer {
         }
     }
 
-    /// Draws a dashed blue selection outline around a selected annotation item.
+    /// Draws a dashed blue selection outline and draggable corner/endpoint handles around a selected annotation.
     public static func drawSelectionHighlight(for item: AnnotationItem, in ctx: CGContext) {
         let box = boundingRect(of: item).insetBy(dx: -5, dy: -5)
         ctx.saveGState()
@@ -234,6 +246,79 @@ public enum AnnotationRenderer {
         ctx.addPath(path)
         ctx.strokePath()
         ctx.restoreGState()
+
+        // Draw interactive handles
+        let hs: CGFloat = 8.5
+        for (_, pt) in handles(for: item) {
+            let hr = CGRect(x: pt.x - hs / 2, y: pt.y - hs / 2, width: hs, height: hs)
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: hr)
+            ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.strokeEllipse(in: hr)
+            ctx.restoreGState()
+        }
+    }
+
+    /// Returns draggable resize/endpoint handles for editable annotations.
+    public static func handles(for item: AnnotationItem) -> [(AnnotationHandle, CGPoint)] {
+        switch item.tool {
+        case .arrow, .line:
+            return [(.start, item.startPoint), (.end, item.endPoint)]
+        case .rectangle, .ellipse:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            return [
+                (.topLeft, CGPoint(x: r.minX, y: r.maxY)),
+                (.topRight, CGPoint(x: r.maxX, y: r.maxY)),
+                (.bottomLeft, CGPoint(x: r.minX, y: r.minY)),
+                (.bottomRight, CGPoint(x: r.maxX, y: r.minY))
+            ]
+        case .mosaic, .blur where item.isRectangularMask:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            return [
+                (.topLeft, CGPoint(x: r.minX, y: r.maxY)),
+                (.topRight, CGPoint(x: r.maxX, y: r.maxY)),
+                (.bottomLeft, CGPoint(x: r.minX, y: r.minY)),
+                (.bottomRight, CGPoint(x: r.maxX, y: r.minY))
+            ]
+        default:
+            return []
+        }
+    }
+
+    public static func hitTestHandle(point: CGPoint, item: AnnotationItem, radius: CGFloat = 10.0) -> AnnotationHandle? {
+        for (handle, pt) in handles(for: item) {
+            if hypot(point.x - pt.x, point.y - pt.y) <= radius {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    public static func applyHandleDrag(item: inout AnnotationItem, handle: AnnotationHandle, to point: CGPoint) {
+        switch handle {
+        case .start:
+            item.startPoint = point
+        case .end:
+            item.endPoint = point
+        case .topLeft:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            item.startPoint = CGPoint(x: point.x, y: r.minY)
+            item.endPoint = CGPoint(x: r.maxX, y: point.y)
+        case .topRight:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            item.startPoint = CGPoint(x: r.minX, y: r.minY)
+            item.endPoint = point
+        case .bottomLeft:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            item.startPoint = point
+            item.endPoint = CGPoint(x: r.maxX, y: r.maxY)
+        case .bottomRight:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            item.startPoint = CGPoint(x: r.minX, y: point.y)
+            item.endPoint = CGPoint(x: point.x, y: r.maxY)
+        }
     }
 
     /// Computes selection-local bounding box for an annotation item.
@@ -245,6 +330,9 @@ public enum AnnotationRenderer {
             let r = normalizedRect(from: item.startPoint, to: item.endPoint)
             return r.insetBy(dx: -max(4, item.lineWidth), dy: -max(4, item.lineWidth))
         case .freehand, .highlighter, .mosaic, .blur:
+            if (item.tool == .mosaic || item.tool == .blur) && item.isRectangularMask {
+                return normalizedRect(from: item.startPoint, to: item.endPoint)
+            }
             if item.points.count >= 2 {
                 var minX = CGFloat.greatestFiniteMagnitude
                 var minY = CGFloat.greatestFiniteMagnitude
@@ -301,6 +389,9 @@ public enum AnnotationRenderer {
         case .arrow, .line:
             return distanceFromPointToSegment(point, item.startPoint, item.endPoint) <= max(tolerance, item.lineWidth + 5)
         case .freehand, .highlighter, .mosaic, .blur:
+            if (item.tool == .mosaic || item.tool == .blur) && item.isRectangularMask {
+                return normalizedRect(from: item.startPoint, to: item.endPoint).insetBy(dx: -4, dy: -4).contains(point)
+            }
             if item.points.count >= 2 {
                 let threshold = (item.tool == .freehand) ? max(tolerance, item.lineWidth + 5) : max(12, item.lineWidth * 2.5)
                 for i in 0..<(item.points.count - 1) {
@@ -474,8 +565,12 @@ public enum AnnotationRenderer {
         selectionSize: CGSize,
         overlayImage: CGImage?
     ) {
-        let path = CGMutablePath()
-        if item.points.count >= 2 {
+        if item.isRectangularMask {
+            let rect = normalizedRect(from: item.startPoint, to: item.endPoint)
+            guard rect.width > 1, rect.height > 1 else { return }
+            ctx.clip(to: rect)
+        } else if item.points.count >= 2 {
+            let path = CGMutablePath()
             path.move(to: item.points[0])
             for pt in item.points.dropFirst() {
                 path.addLine(to: pt)

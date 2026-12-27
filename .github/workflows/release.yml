@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -19,7 +19,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Print toolchain info
         run: |
@@ -30,7 +30,7 @@ jobs:
       - name: Run core self-tests
         run: swift run LumiShotSelfTest
 
-      - name: Build Universal App & DMG
+      - name: Build Universal App, DMG & SHA256
         run: |
           set -o pipefail
           chmod +x scripts/bundle.sh scripts/generate_icon.swift
@@ -54,20 +54,20 @@ jobs:
             TAG="${{ github.event.inputs.tag }}"
           fi
           DMG_FILE="$(ls dist/LumiShot-*-universal.dmg | head -n 1)"
+          SHA_FILE="${DMG_FILE}.sha256"
 
           NOTES=$(cat <<'EOF'
           ## LumiShot 免费开源 macOS 截图 / 美化 / 长截图 / 录屏工具
 
-          - **区域 & 窗口智能截图**：默认快捷键 `Option + A` (`⌥A`)，支持自定义、实时像素放大镜 & 取色器（按 `C` 复制 HEX 色值）
-          - **可二次编辑的完整标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、马赛克、**高斯模糊**、序号、**底色文字标签**；单击已有标注可拖动/改色/删改文字
-          - **一键截图美化**：8 套渐变背景 + 圆角阴影 + macOS 窗口标题栏，一键导出高颜值分享图
-          - **滚动长截图 + 侧边实时预览**：实时缩略图预览、滑太快提醒、自动处理固定顶栏/底栏，支持手动与自动滚动
-          - **屏幕录制（MP4 / GIF + 系统内录）**：**3-2-1 倒计时**、系统内录、可选麦克风、录完右下角**可拖拽迷你预览卡**
-          - **桌面置顶贴图 + 离线 OCR / 二维码**：苹果原生 Vision 离线识别中英文与二维码
-          - **最近 20 条截图历史 + 开机自启 + 菜单栏检查更新**
+          - **区域 & 窗口智能截图**：默认快捷键 `Option + A` (`⌥A`)，支持**延时 3 秒 / 5 秒截图**、**快捷键冲突主动检测提示**、多显示器选区自动互斥、像素放大镜 & 取色器（按 `C` 复制 HEX）
+          - **可二次编辑的完整标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、马赛克、高斯模糊（支持**矩形打码模式** / `Shift` 拖框）、序号、底色文字标签；选中标注可拖动移动、**拖拽四角/起止点缩放**、改色、双击改文字或 `Delete` 单删
+          - **一键截图美化**：8 套渐变背景 + 圆角阴影 + macOS 深/浅色窗口标题栏
+          - **滚动长截图 + 侧边实时预览 + 裁边微调**：实时缩略图预览、滑太快提醒、自动处理固定顶栏/底栏，预览窗支持**顶部/底部快速裁边**
+          - **屏幕录制（MP4 / GIF + 系统内录）**：3-2-1 倒计时、系统内录、可选麦克风、**点击高亮涟漪 & 快捷键按键提示**、录完右下角可拖拽迷你预览浮窗支持 **MP4 一键转 GIF**
+          - **桌面置顶贴图 + 离线 OCR / 二维码 + 最近 20 条截图历史 + 开机自启 + 检查更新**
 
           ### 安装说明（Apple Silicon & Intel 通用，需 macOS 14.0+）
-          1. 下载下方 `universal.dmg`，打开后将 `LumiShot.app` 拖入 `Applications` 文件夹。
+          1. 下载下方 `universal.dmg`（附 `.sha256` 校验文件），打开后将 `LumiShot.app` 拖入 `Applications` 文件夹。
           2. 首次打开如提示“无法验证开发者”或“已损坏”（免费开源未购苹果付费公证证书），在「终端」执行一次以下命令即可：
              ```bash
              xattr -cr /Applications/LumiShot.app
@@ -77,9 +77,9 @@ jobs:
           )
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG_FILE" --clobber
+            gh release upload "$TAG" "$DMG_FILE" "$SHA_FILE" --clobber
           else
-            gh release create "$TAG" "$DMG_FILE" \
+            gh release create "$TAG" "$DMG_FILE" "$SHA_FILE" \
               --title "LumiShot $TAG" \
               --notes "$NOTES"
           fi

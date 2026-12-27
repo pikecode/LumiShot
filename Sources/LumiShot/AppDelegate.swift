@@ -35,8 +35,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        let shortcutStr = AppSettingsStore.shared.combo(for: .capture)?.displayString ?? "⌥A"
-        FloatingHUDToast.show("LumiShot v\(UpdateChecker.currentVersion) 已就绪（快捷键 \(shortcutStr)）", icon: "camera.viewfinder", duration: 2.2)
+        let failed = GlobalHotkeyManager.shared.failedActions
+        if !failed.isEmpty {
+            let names = failed.compactMap { AppSettingsStore.shared.combo(for: $0)?.displayString }.sorted().joined(separator: "、")
+            FloatingHUDToast.show("快捷键 \(names) 已被其他应用占用，请在设置中修改", icon: "exclamationmark.triangle.fill", duration: 4.0)
+        } else {
+            let shortcutStr = AppSettingsStore.shared.combo(for: .capture)?.displayString ?? "⌥A"
+            FloatingHUDToast.show("LumiShot v\(UpdateChecker.currentVersion) 已就绪（快捷键 \(shortcutStr)）", icon: "camera.viewfinder", duration: 2.2)
+        }
     }
 
     private func setupStatusBar() {
@@ -96,6 +102,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         capItem.target = self
         capItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
         menu.addItem(capItem)
+
+        let delay3Item = NSMenuItem(title: "延时 3 秒截图", action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
+        delay3Item.target = self
+        delay3Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        menu.addItem(delay3Item)
+
+        let delay5Item = NSMenuItem(title: "延时 5 秒截图", action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
+        delay5Item.target = self
+        delay5Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        menu.addItem(delay5Item)
 
         let scrollItem = NSMenuItem(title: label("滚动长截图", for: .scrollingCapture), action: #selector(startScrollingCapture), keyEquivalent: "")
         scrollItem.target = self
@@ -216,6 +232,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc public func startScreenshot() {
         beginOverlay(mode: .screenshot)
+    }
+
+    @objc public func startDelayedScreenshot3s() {
+        DelayedCaptureController.shared.start(seconds: 3) { [weak self] in
+            self?.beginOverlay(mode: .screenshot)
+        }
+    }
+
+    @objc public func startDelayedScreenshot5s() {
+        DelayedCaptureController.shared.start(seconds: 5) { [weak self] in
+            self?.beginOverlay(mode: .screenshot)
+        }
     }
 
     @objc public func startScrollingCapture() {

@@ -32,6 +32,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private let localWindows: [DetectedWindowInfo]
     private let mode: CaptureOverlayMode
     private let onComplete: (CaptureOverlayResult) -> Void
+    public var onSelectionStarted: (() -> Void)?
 
     private enum SelectionState {
         case idle
@@ -41,6 +42,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         case resizingSelection(handle: ResizeHandle, startMouse: CGPoint, initialRect: CGRect)
         case drawingAnnotation
         case movingAnnotation(id: UUID, lastLocalPoint: CGPoint)
+        case resizingAnnotationHandle(id: UUID, handle: AnnotationHandle)
     }
 
     private enum ResizeHandle: CaseIterable {
@@ -58,6 +60,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var activeColor: RGBAColor = .red
     private var activeLineWidth: CGFloat = 3.0
     private var activeTextHasBackground: Bool = true
+    private var activeRectMaskMode: Bool = false
     private var annotations: [AnnotationItem] = []
     private var redoStack: [AnnotationItem] = []
     private var currentAnnotation: AnnotationItem?
@@ -82,6 +85,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var colorButtons: [NSButton] = []
     private var widthButtons: [NSButton] = []
     private var textBgToggleButton: NSButton?
+    private var rectMaskToggleButton: NSButton?
     private var deleteSelectedButton: NSButton?
 
     // Pixel buffer for instant color picking without repeated CGImage locks
@@ -581,6 +585,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         switch state {
         case .idle:
+            onSelectionStarted?()
             state = .draggingNew(start: pt)
             selectionRect = CGRect(origin: pt, size: .zero)
             hideToolbars()
@@ -608,22 +613,35 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                     needsDisplay = true
                     return
                 } else {
+                    let useRectMask = (activeTool == .mosaic || activeTool == .blur) &&
+                        (activeRectMaskMode || event.modifierFlags.contains(.shift))
                     state = .drawingAnnotation
                     currentAnnotation = AnnotationItem(
                         tool: activeTool,
                         startPoint: localPt,
                         endPoint: localPt,
-                        points: [localPt],
+                        points: useRectMask ? [] : [localPt],
                         lineWidth: activeLineWidth,
                         color: activeColor,
-                        hasTextBackground: activeTextHasBackground
+                        hasTextBackground: activeTextHasBackground,
+                        isRectangularMask: useRectMask
                     )
                     needsDisplay = true
                     return
                 }
             }
 
-            // Check resize handles first
+            // Check selected annotation's corner/endpoint handles FIRST (so handles inside selection work smoothly)
+            if activeTool == .none, let selID = selectedAnnotationID,
+               let selItem = annotations.first(where: { $0.id == selID }) {
+                let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
+                if let annHandle = AnnotationRenderer.hitTestHandle(point: localPt, item: selItem) {
+                    state = .resizingAnnotationHandle(id: selID, handle: annHandle)
+                    return
+                }
+            }
+
+            // Check selection resize handles
             if activeTool == .none, let handle = hitTestResizeHandle(at: pt) {
                 selectedAnnotationID = nil
                 state = .resizingSelection(handle: handle, startMouse: pt, initialRect: selectionRect)
@@ -699,7 +717,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 y: min(max(0, pt.y - selectionRect.minY), selectionRect.height)
             )
             item.endPoint = localPt
-            if item.tool == .freehand || item.tool == .highlighter || item.tool == .mosaic || item.tool == .blur {
+            if (item.tool == .freehand || item.tool == .highlighter || ((item.tool == .mosaic || item.tool == .blur) && !item.isRectangularMask)) {
                 if let last = item.points.last, hypot(last.x - localPt.x, last.y - localPt.y) >= 2.0 {
                     item.points.append(localPt)
                 }
@@ -714,6 +732,16 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             if let idx = annotations.firstIndex(where: { $0.id == id }) {
                 annotations[idx].translate(dx: dx, dy: dy)
                 state = .movingAnnotation(id: id, lastLocalPoint: localPt)
+                needsDisplay = true
+            }
+
+        case .resizingAnnotationHandle(let id, let handle):
+            let localPt = CGPoint(
+                x: min(max(0, pt.x - selectionRect.minX), selectionRect.width),
+                y: min(max(0, pt.y - selectionRect.minY), selectionRect.height)
+            )
+            if let idx = annotations.firstIndex(where: { $0.id == id }) {
+                AnnotationRenderer.applyHandleDrag(item: &annotations[idx], handle: handle, to: localPt)
                 needsDisplay = true
             }
 
@@ -742,7 +770,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             state = .selected
             handleSelectionFinalizedIfDirectMode()
 
-        case .movingSelection, .resizingSelection, .movingAnnotation:
+        case .movingSelection, .resizingSelection, .movingAnnotation, .resizingAnnotationHandle:
             state = .selected
             positionAndShowToolbars()
             needsDisplay = true
@@ -1171,6 +1199,27 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         textBgToggleButton = bgToggle
         subStack.addArrangedSubview(bgToggle)
 
+        // Rectangular mask toggle for mosaic / blur (or hold Shift while dragging)
+        let rectMaskBtn = ActionButton()
+        rectMaskBtn.isBordered = false
+        rectMaskBtn.title = "矩形打码"
+        rectMaskBtn.toolTip = "开启后拖拉规整矩形隐私框（也可按住 Shift 拖拽）"
+        rectMaskBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        rectMaskBtn.contentTintColor = .white
+        rectMaskBtn.wantsLayer = true
+        rectMaskBtn.layer?.cornerRadius = 5
+        rectMaskBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            rectMaskBtn.heightAnchor.constraint(equalToConstant: 22),
+            rectMaskBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        ])
+        rectMaskBtn.onClick = { [weak self] in
+            self?.activeRectMaskMode.toggle()
+            self?.refreshSubToolbarHighlights()
+        }
+        rectMaskToggleButton = rectMaskBtn
+        subStack.addArrangedSubview(rectMaskBtn)
+
         // Delete selected annotation button
         let delBtn = ActionButton()
         delBtn.isBordered = false
@@ -1263,6 +1312,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let showTextToggle = (activeTool == .text) || (selectedItem?.tool == .text)
         textBgToggleButton?.isHidden = !showTextToggle
         textBgToggleButton?.layer?.backgroundColor = activeTextHasBackground
+            ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+            : NSColor.white.withAlphaComponent(0.14).cgColor
+
+        let showMaskToggle = (activeTool == .mosaic || activeTool == .blur)
+        rectMaskToggleButton?.isHidden = !showMaskToggle
+        rectMaskToggleButton?.layer?.backgroundColor = activeRectMaskMode
             ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor
             : NSColor.white.withAlphaComponent(0.14).cgColor
 
@@ -1409,11 +1464,17 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         onComplete(.startRecording(globalRect(fromLocal: selectionRect)))
     }
 
+    public func clearSelectionFromSibling() {
+        if case .idle = state, selectionRect == .zero { return }
+        resetToIdle()
+    }
+
     private func resetToIdle() {
         commitActiveTextFieldIfNeeded()
         selectionRect = .zero
         annotations.removeAll()
         redoStack.removeAll()
+        selectedAnnotationID = nil
         nextCounterNumber = 1
         activeTool = .none
         state = .idle

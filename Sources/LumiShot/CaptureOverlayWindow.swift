@@ -31,6 +31,10 @@ public final class CaptureOverlayWindow: NSPanel {
         )
         self.contentView = view
     }
+
+    public var overlayView: CaptureOverlayView? {
+        contentView as? CaptureOverlayView
+    }
 }
 
 @MainActor
@@ -66,6 +70,17 @@ public final class CaptureSessionCoordinator {
                         ) { [weak self] result in
                             self?.closeAllOverlays()
                             onResult(result)
+                        }
+                        // Multi-display mutual exclusion: starting selection on one display clears others
+                        win.overlayView?.onSelectionStarted = { [weak self, weak win] in
+                            guard let self, let activeWin = win else { return }
+                            for other in self.overlayWindows where other !== activeWin {
+                                other.overlayView?.clearSelectionFromSibling()
+                            }
+                            activeWin.makeKeyAndOrderFront(nil)
+                            if let v = activeWin.overlayView {
+                                activeWin.makeFirstResponder(v)
+                            }
                         }
                         self.overlayWindows.append(win)
                         if snap.screen.frame.contains(mouseLoc) {

@@ -457,10 +457,14 @@ private final class ScrollingSidebarPreviewPanel: NSPanel {
 private final class LongImagePreviewController: NSWindowController {
     private static var openControllers: [LongImagePreviewController] = []
 
-    private let cgImage: CGImage
+    private let originalImage: CGImage
+    private var croppedImage: CGImage
     private let scrollView = NSScrollView()
     private let imageView = NSImageView()
+    private let dimLabel = NSTextField(labelWithString: "")
     private let fitCheckbox = NSButton(checkboxWithTitle: "适应窗口宽度", target: nil, action: nil)
+    private let trimTopSlider = NSSlider(value: 0, minValue: 0, maxValue: 0.35, target: nil, action: nil)
+    private let trimBottomSlider = NSSlider(value: 0, minValue: 0, maxValue: 0.35, target: nil, action: nil)
 
     static func present(cgImage: CGImage) {
         let controller = LongImagePreviewController(cgImage: cgImage)
@@ -480,10 +484,11 @@ private final class LongImagePreviewController: NSWindowController {
     }
 
     private init(cgImage: CGImage) {
-        self.cgImage = cgImage
+        self.originalImage = cgImage
+        self.croppedImage = cgImage
         let screenH = NSScreen.main?.visibleFrame.height ?? 850
         let winH = min(screenH * 0.85, 780)
-        let winW: CGFloat = min(max(560, CGFloat(cgImage.width) / 2.0 + 48), 960)
+        let winW: CGFloat = min(max(620, CGFloat(cgImage.width) / 2.0 + 48), 960)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
@@ -492,7 +497,7 @@ private final class LongImagePreviewController: NSWindowController {
             defer: false
         )
         window.title = "长截图预览 (\(cgImage.width) × \(cgImage.height)px)"
-        window.minSize = NSSize(width: 480, height: 340)
+        window.minSize = NSSize(width: 540, height: 360)
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)
@@ -523,9 +528,9 @@ private final class LongImagePreviewController: NSWindowController {
         let topBar = NSStackView()
         topBar.orientation = .horizontal
         topBar.spacing = 10
-        topBar.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        topBar.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
 
-        let dimLabel = NSTextField(labelWithString: "\(cgImage.width) × \(cgImage.height) px")
+        dimLabel.stringValue = "\(croppedImage.width) × \(croppedImage.height) px"
         dimLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         dimLabel.textColor = .secondaryLabelColor
         topBar.addArrangedSubview(dimLabel)
@@ -568,6 +573,47 @@ private final class LongImagePreviewController: NSWindowController {
 
         root.addArrangedSubview(topBar)
 
+        // Quick Top/Bottom Trim Bar
+        let trimBar = NSStackView()
+        trimBar.orientation = .horizontal
+        trimBar.spacing = 10
+        trimBar.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 8, right: 14)
+
+        let topLbl = NSTextField(labelWithString: "裁掉顶部：")
+        topLbl.font = NSFont.systemFont(ofSize: 11.5)
+        topLbl.textColor = .secondaryLabelColor
+        trimBar.addArrangedSubview(topLbl)
+
+        trimTopSlider.controlSize = .small
+        trimTopSlider.target = self
+        trimTopSlider.action = #selector(trimSliderChanged)
+        trimTopSlider.translatesAutoresizingMaskIntoConstraints = false
+        trimTopSlider.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        trimBar.addArrangedSubview(trimTopSlider)
+
+        let botLbl = NSTextField(labelWithString: "裁掉底部：")
+        botLbl.font = NSFont.systemFont(ofSize: 11.5)
+        botLbl.textColor = .secondaryLabelColor
+        trimBar.addArrangedSubview(botLbl)
+
+        trimBottomSlider.controlSize = .small
+        trimBottomSlider.target = self
+        trimBottomSlider.action = #selector(trimSliderChanged)
+        trimBottomSlider.translatesAutoresizingMaskIntoConstraints = false
+        trimBottomSlider.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        trimBar.addArrangedSubview(trimBottomSlider)
+
+        let resetTrimBtn = NSButton(title: "重置裁边", target: self, action: #selector(resetTrim))
+        resetTrimBtn.bezelStyle = .rounded
+        resetTrimBtn.controlSize = .mini
+        trimBar.addArrangedSubview(resetTrimBtn)
+
+        let trimSpacer = NSView()
+        trimSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        trimBar.addArrangedSubview(trimSpacer)
+
+        root.addArrangedSubview(trimBar)
+
         let divider = NSBox()
         divider.boxType = .separator
         root.addArrangedSubview(divider)
@@ -579,7 +625,7 @@ private final class LongImagePreviewController: NSWindowController {
         scrollView.drawsBackground = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let nsImg = NSImage(cgImage: croppedImage, size: NSSize(width: croppedImage.width, height: croppedImage.height))
         imageView.image = nsImg
         imageView.imageScaling = .scaleProportionallyUpOrDown
         scrollView.documentView = imageView
@@ -605,9 +651,25 @@ private final class LongImagePreviewController: NSWindowController {
         updateImageLayout()
     }
 
+    @objc private func trimSliderChanged() {
+        let top = CGFloat(trimTopSlider.doubleValue)
+        let bot = CGFloat(trimBottomSlider.doubleValue)
+        croppedImage = ImageCropper.cropVertical(image: originalImage, trimTopRatio: top, trimBottomRatio: bot) ?? originalImage
+        dimLabel.stringValue = "\(croppedImage.width) × \(croppedImage.height) px"
+        window?.title = "长截图预览 (\(croppedImage.width) × \(croppedImage.height)px)"
+        imageView.image = NSImage(cgImage: croppedImage, size: NSSize(width: croppedImage.width, height: croppedImage.height))
+        updateImageLayout()
+    }
+
+    @objc private func resetTrim() {
+        trimTopSlider.doubleValue = 0
+        trimBottomSlider.doubleValue = 0
+        trimSliderChanged()
+    }
+
     private func updateImageLayout() {
-        let imgW = CGFloat(cgImage.width)
-        let imgH = CGFloat(cgImage.height)
+        let imgW = CGFloat(croppedImage.width)
+        let imgH = CGFloat(croppedImage.height)
         guard imgW > 0, imgH > 0 else { return }
 
         if fitCheckbox.state == .on {
@@ -626,11 +688,11 @@ private final class LongImagePreviewController: NSWindowController {
     }
 
     @objc private func beautifyImage() {
-        BeautifyWindowController.present(cgImage: cgImage)
+        BeautifyWindowController.present(cgImage: croppedImage)
     }
 
     @objc private func runOCR() {
-        let img = cgImage
+        let img = croppedImage
         Task {
             do {
                 let text = try await OCRService.recognizeText(in: img)
@@ -651,23 +713,23 @@ private final class LongImagePreviewController: NSWindowController {
 
     @objc private func pinImage() {
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-        let naturalW = CGFloat(cgImage.width) / scale
-        let naturalH = CGFloat(cgImage.height) / scale
+        let naturalW = CGFloat(croppedImage.width) / scale
+        let naturalH = CGFloat(croppedImage.height) / scale
         let ratio = min(1.0, min(520 / max(1, naturalW), 680 / max(1, naturalH)))
         let size = NSSize(width: max(80, naturalW * ratio), height: max(80, naturalH * ratio))
         let sf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = CGRect(x: sf.midX - size.width / 2, y: sf.midY - size.height / 2, width: size.width, height: size.height)
-        PinWindowManager.shared.pin(cgImage: cgImage, at: frame)
+        PinWindowManager.shared.pin(cgImage: croppedImage, at: frame)
     }
 
     @objc private func saveImage() {
-        if let url = ImageIOHelper.saveWithDialog(cgImage: cgImage, prefix: "LumiShot_Long") {
+        if let url = ImageIOHelper.saveWithDialog(cgImage: croppedImage, prefix: "LumiShot_Long") {
             FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
         }
     }
 
     @objc private func copyImage() {
-        ImageIOHelper.copyToPasteboard(cgImage: cgImage)
+        ImageIOHelper.copyToPasteboard(cgImage: croppedImage)
         FloatingHUDToast.show("已复制长截图到剪贴板")
     }
 }
