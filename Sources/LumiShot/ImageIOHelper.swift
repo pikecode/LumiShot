@@ -4,29 +4,58 @@ import UniformTypeIdentifiers
 import LumiShotCore
 
 public enum ImageIOHelper {
-    /// Copies a CGImage to the general pasteboard with crisp PNG data and proper logical point size.
-    public static func copyToPasteboard(cgImage: CGImage, logicalSize: NSSize? = nil) {
+    /// Copies a CGImage to the general pasteboard as a single pasteboard item containing PNG + TIFF representations.
+    /// Returns the encoded PNG data so callers (e.g. CaptureHistoryManager) can reuse it without double-encoding.
+    @discardableResult
+    public static func copyToPasteboard(cgImage: CGImage, logicalSize: NSSize? = nil) -> Data? {
         let size = logicalSize ?? NSSize(
             width: CGFloat(cgImage.width) / (NSScreen.main?.backingScaleFactor ?? 2.0),
             height: CGFloat(cgImage.height) / (NSScreen.main?.backingScaleFactor ?? 2.0)
         )
         let nsImage = NSImage(cgImage: cgImage, size: size)
+        let pngData = encodeImage(cgImage: cgImage, format: .png)
+
         let pb = NSPasteboard.general
         pb.clearContents()
 
-        if let pngData = encodeImage(cgImage: cgImage, format: .png) {
-            pb.setData(pngData, forType: .png)
+        let item = NSPasteboardItem()
+        if let pngData = pngData {
+            item.setData(pngData, forType: .png)
         }
-        pb.writeObjects([nsImage])
+        if let tiffData = nsImage.tiffRepresentation {
+            item.setData(tiffData, forType: .tiff)
+        }
+        if !pb.writeObjects([item]) {
+            pb.writeObjects([nsImage])
+        }
 
         if AppSettingsStore.shared.playCaptureSound {
             NSSound(named: NSSound.Name("Pop"))?.play()
         }
+        return pngData
     }
 
-    /// Reads an image from the general pasteboard (for Pin from Clipboard).
+    /// Reads an image from the general pasteboard (for Pin/Beautify from Clipboard).
+    /// Handles both raw image data and image files copied in Finder (avoiding Finder icon thumbnails).
     public static func readImageFromPasteboard() -> (CGImage, NSSize)? {
         let pb = NSPasteboard.general
+
+        // 1. If user copied an image file in Finder, load the actual file rather than its Finder icon
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            for url in urls {
+                if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+                   let fileImg = NSImage(contentsOf: url) {
+                    var rect = CGRect(origin: .zero, size: fileImg.size)
+                    if let cgImage = fileImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+                        let logical = NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
+                        return (cgImage, logical)
+                    }
+                }
+            }
+        }
+
+        // 2. Otherwise read image data directly from pasteboard
         guard let nsImage = NSImage(pasteboard: pb) else { return nil }
         var rect = CGRect(origin: .zero, size: nsImage.size)
         guard let cgImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
@@ -78,16 +107,41 @@ public enum ImageIOHelper {
     }
 
     @MainActor
-    public static func saveDirectly(cgImage: CGImage, prefix: String = "LumiShot") -> URL? {
+    public static func saveDirectly(cgImage: CGImage, prefix: String = "LumiShot", playSound: Bool = true) -> URL? {
         let settings = AppSettingsStore.shared
         let url = settings.defaultFileURL(prefix: prefix, ext: settings.imageFormat.rawValue)
         guard let data = encodeImage(cgImage: cgImage, format: settings.imageFormat) else { return nil }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
+            if playSound && settings.playCaptureSound {
+                NSSound(named: NSSound.Name("Glass"))?.play()
+            }
             return url
         } catch {
             return nil
+        }
+    }
+
+    /// Saves a CGImage directly to the default save directory on a background queue (non-blocking).
+    public static func saveDirectlyInBackground(cgImage: CGImage, prefix: String = "LumiShot", pngData: Data? = nil) {
+        let settings = AppSettingsStore.shared
+        let format = settings.imageFormat
+        let url = settings.defaultFileURL(prefix: prefix, ext: format.rawValue)
+        Task.detached(priority: .utility) {
+            let data: Data?
+            if format == .png, let existing = pngData {
+                data = existing
+            } else {
+                data = encodeImage(cgImage: cgImage, format: format)
+            }
+            guard let data else { return }
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                // Ignore background auto-save failure silently
+            }
         }
     }
 }

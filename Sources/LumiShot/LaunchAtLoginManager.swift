@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ServiceManagement
+import LumiShotCore
 
 /// Reliable Launch at Login manager:
 /// Uses SMAppService when permitted, and transparently falls back to a standard user LaunchAgent
@@ -21,7 +22,8 @@ public enum LaunchAtLoginManager {
     }
 
     public static var isEnabled: Bool {
-        if SMAppService.mainApp.status == .enabled {
+        let status = SMAppService.mainApp.status
+        if status == .enabled || status == .requiresApproval {
             return true
         }
         return hasLaunchAgentPlist
@@ -29,12 +31,12 @@ public enum LaunchAtLoginManager {
 
     public static var statusDescription: String {
         if SMAppService.mainApp.status == .enabled || hasLaunchAgentPlist {
-            return "已开启"
+            return L10n.tr("已开启", "Enabled")
         }
         if SMAppService.mainApp.status == .requiresApproval {
-            return "需在系统设置“登录项”中允许"
+            return L10n.tr("需在系统设置“登录项”中允许", "Needs approval in System Login Items")
         }
-        return "未开启"
+        return L10n.tr("未开启", "Disabled")
     }
 
     @discardableResult
@@ -45,11 +47,18 @@ public enum LaunchAtLoginManager {
 
         if enabled {
             // Try native SMAppService first
-            if (try? SMAppService.mainApp.register()) != nil, SMAppService.mainApp.status == .enabled {
-                try? FileManager.default.removeItem(at: launchAgentURL)
-                return nil
+            do {
+                try SMAppService.mainApp.register()
+                let status = SMAppService.mainApp.status
+                // If SMAppService succeeded OR simply awaits user approval in System Settings,
+                // do NOT write a duplicate LaunchAgent plist.
+                if status == .enabled || status == .requiresApproval {
+                    try? FileManager.default.removeItem(at: launchAgentURL)
+                    return nil
+                }
+            } catch {
+                // Ad-hoc unsigned builds may fail SMAppService registration -> fallback to LaunchAgent below
             }
-            // Fallback to user LaunchAgent plist (100% reliable for ad-hoc signed builds)
             return installLaunchAgentPlist()
         } else {
             // Clean both mechanisms so disabling is guaranteed

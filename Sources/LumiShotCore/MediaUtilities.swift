@@ -87,16 +87,24 @@ public enum ImageCropper {
 }
 
 public enum VideoToGIFConverter {
+    public struct ConversionResult: Sendable {
+        public let url: URL
+        public let wasTruncated: Bool
+        public let exportedSeconds: Double
+    }
+
     /// Converts a local MP4/MOV video file into an optimized looping animated GIF using streaming writes + autoreleasepool.
     public static func convert(
         mp4URL: URL,
         fps: Int = 10,
         maxWidth: CGFloat = 960,
         maxDurationSeconds: Double = 30.0
-    ) async throws -> URL {
+    ) async throws -> ConversionResult {
         let asset = AVURLAsset(url: mp4URL)
         let durationTime = try await asset.load(.duration)
-        let totalSeconds = min(max(0.2, CMTimeGetSeconds(durationTime)), maxDurationSeconds)
+        let rawSeconds = max(0.2, CMTimeGetSeconds(durationTime))
+        let wasTruncated = rawSeconds > maxDurationSeconds + 0.1
+        let totalSeconds = min(rawSeconds, maxDurationSeconds)
         let targetFPS = max(4, min(fps, 15))
         let frameCount = max(2, Int((totalSeconds * Double(targetFPS)).rounded()))
 
@@ -112,7 +120,7 @@ public enum VideoToGIFConverter {
         }
 
         guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.gif.identifier as CFString, frameCount, nil) else {
-            throw NSError(domain: "LumiShot", code: -3, userInfo: [NSLocalizedDescriptionKey: "无法创建 GIF 输出文件"])
+            throw NSError(domain: "LumiShot", code: -3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法创建 GIF 输出文件", "Failed to create GIF output file")])
         }
         let fileProps: [String: Any] = [
             kCGImagePropertyGIFDictionary as String: [
@@ -131,20 +139,18 @@ public enum VideoToGIFConverter {
 
         var writtenFrames = 0
         for i in 0..<frameCount {
-            autoreleasepool {
-                let t = CMTime(seconds: Double(i) / Double(targetFPS), preferredTimescale: 600)
-                if let cg = try? generator.copyCGImage(at: t, actualTime: nil) {
-                    CGImageDestinationAddImage(dest, cg, frameProps as CFDictionary)
-                    writtenFrames += 1
-                }
+            let t = CMTime(seconds: Double(i) / Double(targetFPS), preferredTimescale: 600)
+            if let cg = try? await generator.image(at: t).image {
+                CGImageDestinationAddImage(dest, cg, frameProps as CFDictionary)
+                writtenFrames += 1
             }
         }
 
         guard writtenFrames > 0, CGImageDestinationFinalize(dest) else {
             try? FileManager.default.removeItem(at: outURL)
-            throw NSError(domain: "LumiShot", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法从视频提取画面帧或写入 GIF 失败"])
+            throw NSError(domain: "LumiShot", code: -2, userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法从视频提取画面帧或写入 GIF 失败", "Failed to extract video frames or finalize GIF")])
         }
-        return outURL
+        return ConversionResult(url: outURL, wasTruncated: wasTruncated, exportedSeconds: totalSeconds)
     }
 
     public static func writeGIF(frames: [CGImage], fps: Int, to url: URL) -> Bool {

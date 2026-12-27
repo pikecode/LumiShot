@@ -22,7 +22,9 @@ public final class SettingsWindowController: NSWindowController {
     // General UI controls
     private var saveDirLabel: NSTextField!
     private var imageFormatPopup: NSPopUpButton!
+    private var languagePopup: NSPopUpButton!
     private var soundCheckbox: NSButton!
+    private var autoSaveOnCopyCheckbox: NSButton!
     private var launchAtLoginCheckbox: NSButton!
     private var launchStatusLabel: NSTextField!
 
@@ -106,6 +108,10 @@ public final class SettingsWindowController: NSWindowController {
 
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
+        for sub in contentView.subviews { sub.removeFromSuperview() }
+        shortcutButtons.removeAll()
+        conflictLabels.removeAll()
+        window?.title = L10n.tr("LumiShot 偏好设置", "LumiShot Preferences")
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -133,22 +139,22 @@ public final class SettingsWindowController: NSWindowController {
         ])
 
         // Section 1: 通用与启动
-        let s1 = buildSection(title: "通用与启动", content: buildGeneralSectionContent())
+        let s1 = buildSection(title: L10n.tr("通用与启动", "General & Startup"), content: buildGeneralSectionContent())
         mainStack.addArrangedSubview(s1)
         s1.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -40).isActive = true
 
         // Section 2: 快捷键设置
-        let s2 = buildSection(title: "全局快捷键", content: buildShortcutsSectionContent())
+        let s2 = buildSection(title: L10n.tr("全局快捷键", "Global Shortcuts"), content: buildShortcutsSectionContent())
         mainStack.addArrangedSubview(s2)
         s2.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -40).isActive = true
 
         // Section 3: 录屏与动图
-        let s3 = buildSection(title: "录屏与动图", content: buildRecordingSectionContent())
+        let s3 = buildSection(title: L10n.tr("录屏与动图", "Screen Recording & GIF"), content: buildRecordingSectionContent())
         mainStack.addArrangedSubview(s3)
         s3.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -40).isActive = true
 
         // Section 4: 系统权限与版本更新
-        let s4 = buildSection(title: "系统权限与关于", content: buildPermissionsSectionContent())
+        let s4 = buildSection(title: L10n.tr("系统权限与关于", "Permissions & About"), content: buildPermissionsSectionContent())
         mainStack.addArrangedSubview(s4)
         s4.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -40).isActive = true
     }
@@ -188,7 +194,7 @@ public final class SettingsWindowController: NSWindowController {
         let launchRow = NSStackView()
         launchRow.orientation = .horizontal
         launchRow.spacing = 8
-        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "开机登录时自动启动 LumiShot", target: self, action: #selector(launchAtLoginToggled))
+        launchAtLoginCheckbox = NSButton(checkboxWithTitle: L10n.tr("开机登录时自动启动 LumiShot", "Launch LumiShot at Login"), target: self, action: #selector(launchAtLoginToggled))
         launchRow.addArrangedSubview(launchAtLoginCheckbox)
 
         launchStatusLabel = NSTextField(labelWithString: "")
@@ -201,7 +207,7 @@ public final class SettingsWindowController: NSWindowController {
         launchRow.addArrangedSubview(launchSpacer)
 
         let loginSettingsBtn = ActionButton()
-        loginSettingsBtn.title = "系统登录项..."
+        loginSettingsBtn.title = L10n.tr("系统登录项...", "Login Items...")
         loginSettingsBtn.bezelStyle = .rounded
         loginSettingsBtn.controlSize = .small
         loginSettingsBtn.onClick = { LaunchAtLoginManager.openLoginItemsSettings() }
@@ -216,7 +222,7 @@ public final class SettingsWindowController: NSWindowController {
         let dirRow = NSStackView()
         dirRow.orientation = .horizontal
         dirRow.spacing = 10
-        let dirTitle = NSTextField(labelWithString: "默认保存目录：")
+        let dirTitle = NSTextField(labelWithString: L10n.tr("默认保存目录：", "Save Directory:"))
         dirTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         dirRow.addArrangedSubview(dirTitle)
 
@@ -231,7 +237,7 @@ public final class SettingsWindowController: NSWindowController {
         dirRow.addArrangedSubview(dirSpacer)
 
         let openDirBtn = ActionButton()
-        openDirBtn.title = "打开"
+        openDirBtn.title = L10n.tr("打开", "Open")
         openDirBtn.bezelStyle = .rounded
         openDirBtn.controlSize = .small
         openDirBtn.onClick = { [weak self] in
@@ -241,7 +247,7 @@ public final class SettingsWindowController: NSWindowController {
         dirRow.addArrangedSubview(openDirBtn)
 
         let chooseBtn = ActionButton()
-        chooseBtn.title = "更改..."
+        chooseBtn.title = L10n.tr("更改...", "Change...")
         chooseBtn.bezelStyle = .rounded
         chooseBtn.controlSize = .small
         chooseBtn.onClick = { [weak self] in
@@ -260,11 +266,11 @@ public final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(dirRow)
         dirRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
 
-        // Image format & sound row
+        // Image format & Language row
         let fmtRow = NSStackView()
         fmtRow.orientation = .horizontal
         fmtRow.spacing = 12
-        let fmtTitle = NSTextField(labelWithString: "默认图片格式：")
+        let fmtTitle = NSTextField(labelWithString: L10n.tr("默认图片格式：", "Image Format:"))
         fmtTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         fmtRow.addArrangedSubview(fmtTitle)
 
@@ -277,15 +283,32 @@ public final class SettingsWindowController: NSWindowController {
         imageFormatPopup.action = #selector(imageFormatChanged)
         fmtRow.addArrangedSubview(imageFormatPopup)
 
-        let fmtSpacer = NSView()
-        fmtSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        fmtRow.addArrangedSubview(fmtSpacer)
+        let langSpacer = NSView()
+        langSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fmtRow.addArrangedSubview(langSpacer)
 
-        soundCheckbox = NSButton(checkboxWithTitle: "截图复制/保存时播放提示音", target: self, action: #selector(soundToggled))
-        fmtRow.addArrangedSubview(soundCheckbox)
+        let langTitle = NSTextField(labelWithString: L10n.tr("界面语言：", "Language:"))
+        langTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        fmtRow.addArrangedSubview(langTitle)
+
+        languagePopup = NSPopUpButton()
+        languagePopup.controlSize = .small
+        for lang in AppLanguage.allCases {
+            languagePopup.addItem(withTitle: lang.displayName)
+        }
+        languagePopup.target = self
+        languagePopup.action = #selector(languageChanged)
+        fmtRow.addArrangedSubview(languagePopup)
 
         stack.addArrangedSubview(fmtRow)
         fmtRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+
+        // Checkboxes row (sound + auto-save on copy)
+        soundCheckbox = NSButton(checkboxWithTitle: L10n.tr("截图复制/保存/录屏时播放提示音", "Play sound effects on capture & recording"), target: self, action: #selector(soundToggled))
+        stack.addArrangedSubview(soundCheckbox)
+
+        autoSaveOnCopyCheckbox = NSButton(checkboxWithTitle: L10n.tr("复制截图到剪贴板时，自动静默保存到默认目录（也可按 ⇧⌘S 快速保存）", "Auto-save screenshot to default folder when copying (or press ⇧⌘S)"), target: self, action: #selector(autoSaveToggled))
+        stack.addArrangedSubview(autoSaveOnCopyCheckbox)
 
         return stack
     }
@@ -302,7 +325,10 @@ public final class SettingsWindowController: NSWindowController {
 
         let hintRow = NSStackView()
         hintRow.orientation = .horizontal
-        let hint = NSTextField(labelWithString: "点击右侧按钮按下新组合键（需含 ⌘ / ⌥ / ⇧ / ⌃ 之一），按 ESC 取消。")
+        let hint = NSTextField(labelWithString: L10n.tr(
+            "点击右侧按钮按下新组合键（需含 ⌘ / ⌥ / ⇧ / ⌃ 之一），按 ESC 取消。",
+            "Click a button and press a key combo (with ⌘ / ⌥ / ⇧ / ⌃). Press ESC to cancel."
+        ))
         hint.font = NSFont.systemFont(ofSize: 11.5)
         hint.textColor = .secondaryLabelColor
         hintRow.addArrangedSubview(hint)
@@ -312,7 +338,7 @@ public final class SettingsWindowController: NSWindowController {
         hintRow.addArrangedSubview(hSpacer)
 
         let resetBtn = ActionButton()
-        resetBtn.title = "恢复默认"
+        resetBtn.title = L10n.tr("恢复默认", "Reset Defaults")
         resetBtn.bezelStyle = .rounded
         resetBtn.controlSize = .small
         resetBtn.onClick = { [weak self] in
@@ -335,7 +361,7 @@ public final class SettingsWindowController: NSWindowController {
             titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
             rowStack.addArrangedSubview(titleLabel)
 
-            let conflictLbl = NSTextField(labelWithString: "⚠️ 已被占用")
+            let conflictLbl = NSTextField(labelWithString: L10n.tr("⚠️ 已被占用", "⚠️ In Use"))
             conflictLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             conflictLbl.textColor = .systemRed
             conflictLbl.isHidden = true
@@ -359,7 +385,7 @@ public final class SettingsWindowController: NSWindowController {
             rowStack.addArrangedSubview(recordBtn)
 
             let clearBtn = ActionButton()
-            clearBtn.title = "清除"
+            clearBtn.title = L10n.tr("清除", "Clear")
             clearBtn.bezelStyle = .rounded
             clearBtn.controlSize = .small
             clearBtn.onClick = { [weak self] in
@@ -391,7 +417,7 @@ public final class SettingsWindowController: NSWindowController {
         topRow.orientation = .horizontal
         topRow.spacing = 14
 
-        let fmtTitle = NSTextField(labelWithString: "导出格式：")
+        let fmtTitle = NSTextField(labelWithString: L10n.tr("导出格式：", "Format:"))
         fmtTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         topRow.addArrangedSubview(fmtTitle)
 
@@ -404,13 +430,17 @@ public final class SettingsWindowController: NSWindowController {
         videoFormatPopup.action = #selector(videoFormatChanged)
         topRow.addArrangedSubview(videoFormatPopup)
 
-        let fpsTitle = NSTextField(labelWithString: "帧率：")
+        let fpsTitle = NSTextField(labelWithString: L10n.tr("帧率：", "FPS:"))
         fpsTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         topRow.addArrangedSubview(fpsTitle)
 
         fpsPopup = NSPopUpButton()
         fpsPopup.controlSize = .small
-        fpsPopup.addItems(withTitles: ["15 FPS (轻体积)", "30 FPS (推荐)", "60 FPS (超流畅)"])
+        fpsPopup.addItems(withTitles: [
+            L10n.tr("15 FPS (轻体积)", "15 FPS (Compact)"),
+            L10n.tr("30 FPS (推荐)", "30 FPS (Recommended)"),
+            L10n.tr("60 FPS (超流畅)", "60 FPS (Ultra Smooth)")
+        ])
         fpsPopup.target = self
         fpsPopup.action = #selector(fpsChanged)
         topRow.addArrangedSubview(fpsPopup)
@@ -419,25 +449,28 @@ public final class SettingsWindowController: NSWindowController {
 
         addSeparator(to: stack)
 
-        countdownCheckbox = NSButton(checkboxWithTitle: "开始录屏前显示 3-2-1 倒计时", target: self, action: #selector(recordingCheckboxesChanged))
+        countdownCheckbox = NSButton(checkboxWithTitle: L10n.tr("开始录屏前显示 3-2-1 倒计时", "Show 3-2-1 countdown before recording"), target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(countdownCheckbox)
 
-        sysAudioCheckbox = NSButton(checkboxWithTitle: "录制系统内部声音（原生内录，无需虚拟声卡）", target: self, action: #selector(recordingCheckboxesChanged))
+        sysAudioCheckbox = NSButton(checkboxWithTitle: L10n.tr("录制系统内部声音（原生内录，无需虚拟声卡）", "Capture native system audio (no virtual audio driver needed)"), target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(sysAudioCheckbox)
 
-        micCheckbox = NSButton(checkboxWithTitle: "同时录制麦克风声音（需 macOS 15+ 及麦克风权限）", target: self, action: #selector(recordingCheckboxesChanged))
+        micCheckbox = NSButton(checkboxWithTitle: L10n.tr("同时录制麦克风声音（需 macOS 15+ 及麦克风权限）", "Also record microphone audio (macOS 15+)"), target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(micCheckbox)
 
-        cursorCheckbox = NSButton(checkboxWithTitle: "在录屏画面中显示鼠标光标", target: self, action: #selector(recordingCheckboxesChanged))
+        cursorCheckbox = NSButton(checkboxWithTitle: L10n.tr("在录屏画面中显示鼠标光标", "Show mouse cursor in recordings"), target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(cursorCheckbox)
 
-        clickRippleCheckbox = NSButton(checkboxWithTitle: "录屏时显示鼠标点击高亮涟漪（左键青蓝 / 右键橙色）", target: self, action: #selector(recordingCheckboxesChanged))
+        clickRippleCheckbox = NSButton(checkboxWithTitle: L10n.tr("录屏时显示鼠标点击高亮涟漪（左键青蓝 / 右键橙色）", "Show mouse click highlight ripples (left cyan / right orange)"), target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(clickRippleCheckbox)
 
-        keystrokeCheckbox = NSButton(checkboxWithTitle: "录屏时显示快捷键按键提示（如 ⌘C、⌥A，需辅助功能权限）", target: self, action: #selector(keystrokeCheckboxToggled))
+        keystrokeCheckbox = NSButton(checkboxWithTitle: L10n.tr("录屏时显示快捷键按键提示（如 ⌘C、⌥A，需辅助功能权限）", "Show shortcut keystroke overlay (requires Accessibility permission)"), target: self, action: #selector(keystrokeCheckboxToggled))
         stack.addArrangedSubview(keystrokeCheckbox)
 
-        let gifTip = NSTextField(labelWithString: "提示：MP4 录完后也可在右下角预览浮窗点击「转 GIF」一键导出动图。")
+        let gifTip = NSTextField(labelWithString: L10n.tr(
+            "提示：MP4 录完后也可在右下角预览浮窗点击「转 GIF」一键导出动图。",
+            "Tip: After recording MP4, click 'To GIF' in the floating preview card for instant GIF export."
+        ))
         gifTip.font = NSFont.systemFont(ofSize: 11.5)
         gifTip.textColor = .secondaryLabelColor
         stack.addArrangedSubview(gifTip)
@@ -456,9 +489,9 @@ public final class SettingsWindowController: NSWindowController {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let (r1, l1, b1) = makePermissionRow(
-            title: "屏幕录制与系统录音",
-            subtitle: "必需：用于区域/窗口截图、滚动长截图与录屏内录",
-            actionTitle: "前往设置"
+            title: L10n.tr("屏幕录制与系统录音", "Screen & System Audio Recording"),
+            subtitle: L10n.tr("必需：用于区域/窗口截图、滚动长截图与录屏内录", "Required: Screenshots, scrolling capture & native system audio"),
+            actionTitle: L10n.tr("前往设置", "Open Settings")
         ) {
             PermissionManager.requestScreenRecordingPermission()
             PermissionManager.openScreenRecordingSettings()
@@ -468,9 +501,9 @@ public final class SettingsWindowController: NSWindowController {
         r1.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
 
         let (r2, l2, b2) = makePermissionRow(
-            title: "麦克风",
-            subtitle: "可选：仅在勾选“同时录制麦克风声音”时需要",
-            actionTitle: "请求 / 设置"
+            title: L10n.tr("麦克风", "Microphone"),
+            subtitle: L10n.tr("可选：仅在勾选“同时录制麦克风声音”时需要", "Optional: Only needed when recording microphone audio"),
+            actionTitle: L10n.tr("请求 / 设置", "Request / Settings")
         ) { [weak self] in
             PermissionManager.requestMicrophonePermission { granted in
                 if !granted { PermissionManager.openMicrophoneSettings() }
@@ -482,9 +515,9 @@ public final class SettingsWindowController: NSWindowController {
         r2.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
 
         let (r3, l3, b3) = makePermissionRow(
-            title: "辅助功能",
-            subtitle: "可选：仅在长截图“自动滚动”或录屏“按键提示”时需要",
-            actionTitle: "前往设置"
+            title: L10n.tr("辅助功能", "Accessibility"),
+            subtitle: L10n.tr("可选：仅在长截图“自动滚动”或录屏“按键提示”时需要", "Optional: Only needed for Auto-Scroll or keystroke overlay"),
+            actionTitle: L10n.tr("前往设置", "Open Settings")
         ) {
             PermissionManager.requestAccessibilityPermission()
             PermissionManager.openAccessibilitySettings()
@@ -500,14 +533,14 @@ public final class SettingsWindowController: NSWindowController {
         footer.spacing = 10
 
         let refreshBtn = ActionButton()
-        refreshBtn.title = "刷新权限状态"
+        refreshBtn.title = L10n.tr("刷新权限状态", "Refresh Status")
         refreshBtn.bezelStyle = .rounded
         refreshBtn.controlSize = .small
         refreshBtn.onClick = { [weak self] in self?.refreshPermissionsUI() }
         footer.addArrangedSubview(refreshBtn)
 
         let updateBtn = ActionButton()
-        updateBtn.title = "检查更新"
+        updateBtn.title = L10n.tr("检查更新", "Check for Updates")
         updateBtn.bezelStyle = .rounded
         updateBtn.controlSize = .small
         updateBtn.onClick = { UpdateChecker.shared.checkForUpdates(silentIfLatest: false) }
@@ -517,7 +550,7 @@ public final class SettingsWindowController: NSWindowController {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         footer.addArrangedSubview(spacer)
 
-        let about = NSTextField(labelWithString: "LumiShot v\(UpdateChecker.currentVersion) · MIT 免费开源")
+        let about = NSTextField(labelWithString: L10n.tr("LumiShot v\(UpdateChecker.currentVersion) · MIT 免费开源", "LumiShot v\(UpdateChecker.currentVersion) · MIT Open Source"))
         about.font = NSFont.systemFont(ofSize: 11.5)
         about.textColor = .secondaryLabelColor
         footer.addArrangedSubview(about)
@@ -625,6 +658,19 @@ public final class SettingsWindowController: NSWindowController {
         settings.playCaptureSound = (soundCheckbox.state == .on)
     }
 
+    @objc private func autoSaveToggled() {
+        settings.autoSaveOnCopy = (autoSaveOnCopyCheckbox.state == .on)
+    }
+
+    @objc private func languageChanged() {
+        let idx = languagePopup.indexOfSelectedItem
+        if idx >= 0 && idx < AppLanguage.allCases.count {
+            settings.appLanguage = AppLanguage.allCases[idx]
+            buildUI()
+            refreshAllUI()
+        }
+    }
+
     @objc private func videoFormatChanged() {
         let idx = videoFormatPopup.indexOfSelectedItem
         if idx >= 0 && idx < VideoSaveFormat.allCases.count {
@@ -677,7 +723,11 @@ public final class SettingsWindowController: NSWindowController {
         if let idx = ImageSaveFormat.allCases.firstIndex(of: settings.imageFormat) {
             imageFormatPopup.selectItem(at: idx)
         }
+        if let langIdx = AppLanguage.allCases.firstIndex(of: settings.appLanguage) {
+            languagePopup.selectItem(at: langIdx)
+        }
         soundCheckbox.state = settings.playCaptureSound ? .on : .off
+        autoSaveOnCopyCheckbox.state = settings.autoSaveOnCopy ? .on : .off
         launchAtLoginCheckbox.state = LaunchAtLoginManager.isEnabled ? .on : .off
         launchStatusLabel.stringValue = "(\(LaunchAtLoginManager.statusDescription))"
     }
@@ -687,9 +737,9 @@ public final class SettingsWindowController: NSWindowController {
         for action in ShortcutAction.allCases {
             guard let btn = shortcutButtons[action] else { continue }
             if recordingAction == action {
-                btn.title = "请按下快捷键..."
+                btn.title = L10n.tr("请按下快捷键...", "Press shortcut...")
             } else {
-                btn.title = settings.combo(for: action)?.displayString ?? "未设置"
+                btn.title = settings.combo(for: action)?.displayString ?? L10n.tr("未设置", "None")
             }
             conflictLabels[action]?.isHidden = !failed.contains(action)
         }
@@ -717,18 +767,18 @@ public final class SettingsWindowController: NSWindowController {
 
     private func refreshPermissionsUI() {
         let screenOK = PermissionManager.hasScreenRecordingPermission
-        screenPermLabel.stringValue = (screenOK ? "✅ " : "⚠️ ") + "屏幕录制与系统录音"
-        screenPermButton.title = screenOK ? "已授权" : "前往设置"
+        screenPermLabel.stringValue = (screenOK ? "✅ " : "⚠️ ") + L10n.tr("屏幕录制与系统录音", "Screen & System Audio Recording")
+        screenPermButton.title = screenOK ? L10n.tr("已授权", "Granted") : L10n.tr("前往设置", "Open Settings")
         screenPermButton.isEnabled = !screenOK
 
         let micOK = PermissionManager.hasMicrophonePermission
-        micPermLabel.stringValue = (micOK ? "✅ " : "⚪️ ") + "麦克风"
-        micPermButton.title = micOK ? "已授权" : "请求 / 设置"
+        micPermLabel.stringValue = (micOK ? "✅ " : "⚪️ ") + L10n.tr("麦克风", "Microphone")
+        micPermButton.title = micOK ? L10n.tr("已授权", "Granted") : L10n.tr("请求 / 设置", "Request / Settings")
         micPermButton.isEnabled = !micOK
 
         let axOK = PermissionManager.hasAccessibilityPermission
-        axPermLabel.stringValue = (axOK ? "✅ " : "⚪️ ") + "辅助功能"
-        axPermButton.title = axOK ? "已授权" : "前往设置"
+        axPermLabel.stringValue = (axOK ? "✅ " : "⚪️ ") + L10n.tr("辅助功能", "Accessibility")
+        axPermButton.title = axOK ? L10n.tr("已授权", "Granted") : L10n.tr("前往设置", "Open Settings")
         axPermButton.isEnabled = !axOK
     }
 

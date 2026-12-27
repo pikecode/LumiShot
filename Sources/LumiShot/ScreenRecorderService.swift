@@ -16,6 +16,7 @@ public final class ScreenRecorderController: NSObject {
     public static let shared = ScreenRecorderController()
 
     public var onRecordingStateChanged: ((Bool) -> Void)?
+    public var onRecordingTimeUpdated: ((String) -> Void)?
     public private(set) var isRecording = false
 
     private var stream: SCStream?
@@ -115,6 +116,8 @@ public final class ScreenRecorderController: NSObject {
         let settings = AppSettingsStore.shared
         let targetCenter = CGPoint(x: regionAppKitRect.midX, y: regionAppKitRect.midY)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(targetCenter) }) ?? NSScreen.main else {
+            isStarting = false
+            cleanupUI()
             return
         }
         let displayID = ScreenCoordinateConverter.displayID(for: screen)
@@ -197,8 +200,20 @@ public final class ScreenRecorderController: NSObject {
                     recordSystemAudio: config.capturesAudio,
                     recordMicrophone: enableMic && currentFormat == .mp4
                 )
+                handler.onStreamStoppedWithError = { [weak controller = self] err in
+                    Task { @MainActor in
+                        controller?.handleExternalStreamStop(error: err)
+                    }
+                }
+                handler.onGIFFrameLimitReached = { [weak controller = self] in
+                    Task { @MainActor in
+                        guard let controller, controller.isRecording else { return }
+                        FloatingHUDToast.show(L10n.tr("已达 GIF 最长录制上限，正在自动保存...", "GIF frame limit reached, saving automatically..."), icon: "hourglass", duration: 2.5)
+                        controller.stopRecording(discard: false)
+                    }
+                }
 
-                let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
+                let scStream = SCStream(filter: filter, configuration: config, delegate: handler)
                 let videoQueue = DispatchQueue(label: "com.lumishot.recorder.video", qos: .userInitiated)
                 try scStream.addStreamOutput(handler, type: .screen, sampleHandlerQueue: videoQueue)
 
@@ -222,7 +237,11 @@ public final class ScreenRecorderController: NSObject {
                     self.elapsedSeconds = 0
                     self.lastTickDate = Date()
                     self.onRecordingStateChanged?(true)
+                    self.onRecordingTimeUpdated?("00:00")
                     self.startDurationTimer()
+                    if settings.playCaptureSound {
+                        NSSound(named: NSSound.Name("Pop"))?.play()
+                    }
                     if settings.showClicksInRecording || settings.showKeystrokesInRecording {
                         RecordingOverlayEffects.shared.start(
                             in: regionAppKitRect,
@@ -367,7 +386,9 @@ public final class ScreenRecorderController: NSObject {
                 }
                 self.lastTickDate = now
                 let total = Int(self.elapsedSeconds)
-                self.timerLabel?.stringValue = String(format: "%02d:%02d", total / 60, total % 60)
+                let formatted = String(format: "%02d:%02d", total / 60, total % 60)
+                self.timerLabel?.stringValue = formatted
+                self.onRecordingTimeUpdated?(formatted)
             }
         }
     }
@@ -388,6 +409,13 @@ public final class ScreenRecorderController: NSObject {
     }
 
     public func stopRecording(discard: Bool = false) {
+        Task { @MainActor [weak self] in
+            await self?.stopRecordingAndWait(discard: discard)
+        }
+    }
+
+    /// Stops recording and awaits complete MP4/GIF finalization (safe for graceful app termination).
+    public func stopRecordingAndWait(discard: Bool = false) async {
         guard isRecording else { return }
         isRecording = false
         onRecordingStateChanged?(false)
@@ -397,33 +425,39 @@ public final class ScreenRecorderController: NSObject {
         let activeStream = stream
         let activeHandler = outputHandler
         let outURL = currentOutputURL
+        let format = currentFormat
         stream = nil
         outputHandler = nil
 
         cleanupUI()
 
-        if !discard && currentFormat == .gif {
-            FloatingHUDToast.show("正在生成 GIF 动图...", icon: "hourglass", duration: 3.0)
+        if !discard && format == .gif {
+            FloatingHUDToast.show(L10n.tr("正在生成 GIF 动图...", "Generating GIF..."), icon: "hourglass", duration: 3.0)
         }
 
-        Task {
-            if let s = activeStream {
-                try? await s.stopCapture()
-            }
-            if let handler = activeHandler {
-                let savedURL = await handler.finish(discard: discard)
-                await MainActor.run {
-                    if discard {
-                        if let u = outURL { try? FileManager.default.removeItem(at: u) }
-                        FloatingHUDToast.show("已取消录屏", icon: "xmark.circle")
-                    } else if let url = savedURL {
-                        RecordingResultFloatingPanel.present(fileURL: url)
-                    } else {
-                        FloatingHUDToast.show("录屏保存失败", icon: "exclamationmark.triangle")
-                    }
+        if let s = activeStream {
+            try? await s.stopCapture()
+        }
+        if let handler = activeHandler {
+            let savedURL = await handler.finish(discard: discard)
+            if discard {
+                if let u = outURL { try? FileManager.default.removeItem(at: u) }
+                FloatingHUDToast.show(L10n.tr("已取消录屏", "Recording discarded"), icon: "xmark.circle")
+            } else if let url = savedURL {
+                if AppSettingsStore.shared.playCaptureSound {
+                    NSSound(named: NSSound.Name("Glass"))?.play()
                 }
+                RecordingResultFloatingPanel.present(fileURL: url)
+            } else {
+                FloatingHUDToast.show(L10n.tr("录屏保存失败", "Failed to save recording"), icon: "exclamationmark.triangle")
             }
         }
+    }
+
+    private func handleExternalStreamStop(error: Error) {
+        guard isRecording else { return }
+        FloatingHUDToast.show(L10n.tr("系统停止了屏幕共享，正在保存已录内容...", "Screen sharing stopped by system, saving..."), icon: "exclamationmark.triangle", duration: 2.5)
+        stopRecording(discard: false)
     }
 
     private func cleanupUI() {
@@ -688,22 +722,26 @@ private final class RecordingResultFloatingPanel: NSPanel {
 
         Task {
             do {
-                let gifURL = try await VideoToGIFConverter.convert(mp4URL: srcURL, fps: 10, maxWidth: 960)
+                let result = try await VideoToGIFConverter.convert(mp4URL: srcURL, fps: 10, maxWidth: 960)
+                let gifURL = result.url
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.fileURL = gifURL
                     self.infoLabel?.stringValue = self.formattedFileInfo(for: gifURL)
                     self.dragThumbView?.updateFile(url: gifURL, image: self.generateThumbnail(for: gifURL))
-                    self.convertGIFButton?.title = "已转 GIF ✓"
+                    self.convertGIFButton?.title = L10n.tr("已转 GIF ✓", "GIF Ready ✓")
                     self.convertGIFButton?.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.8).cgColor
-                    FloatingHUDToast.show("GIF 已生成，可直接拖走：\(gifURL.lastPathComponent)")
+                    let msg = result.wasTruncated
+                        ? L10n.tr("已导出前 30 秒 GIF（可直接拖走）：\(gifURL.lastPathComponent)", "Exported first 30s as GIF: \(gifURL.lastPathComponent)")
+                        : L10n.tr("GIF 已生成，可直接拖走：\(gifURL.lastPathComponent)", "GIF ready to drag: \(gifURL.lastPathComponent)")
+                    FloatingHUDToast.show(msg, duration: 2.8)
                     self.scheduleDismiss(after: 12.0)
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.convertGIFButton?.title = "转 GIF"
+                    self?.convertGIFButton?.title = L10n.tr("转 GIF", "To GIF")
                     self?.convertGIFButton?.isEnabled = true
-                    FloatingHUDToast.show("转换 GIF 失败：\(error.localizedDescription)", icon: "xmark.circle")
+                    FloatingHUDToast.show(L10n.tr("转换 GIF 失败：\(error.localizedDescription)", "GIF conversion failed: \(error.localizedDescription)"), icon: "xmark.circle")
                 }
             }
         }
@@ -836,8 +874,11 @@ private final class DraggableFileThumbView: NSView, NSDraggingSource {
     }
 }
 
-/// Thread-safe SCStreamOutput implementation handling MP4 AVAssetWriter encoding and GIF frame capture.
-private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+/// Thread-safe SCStreamOutput + SCStreamDelegate handling MP4 AVAssetWriter encoding and variable-delay streaming GIF capture.
+private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    var onStreamStoppedWithError: ((Error) -> Void)?
+    var onGIFFrameLimitReached: (() -> Void)?
+
     private let outputURL: URL
     private let format: VideoSaveFormat
     private let fps: Int
@@ -853,13 +894,18 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
     private var isPaused = false
     private var pauseStartPTS: CMTime = .invalid
     private var totalPausedDuration: CMTime = .zero
+    private var lastVideoPTS: CMTime = .invalid
+    private var lastAudioPTS: CMTime = .invalid
+    private var lastMicPTS: CMTime = .invalid
     private var isFinished = false
 
-    // Streaming GIF writer (writes frames directly to CGImageDestination with autoreleasepool — ~80% less RAM!)
+    // Streaming GIF writer (writes frames directly to CGImageDestination with accurate variable PTS delays + autoreleasepool)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var gifDestination: CGImageDestination?
-    private var gifFrameProperties: CFDictionary?
+    private var pendingGIFFrame: CGImage?
+    private var pendingGIFPTS: CMTime = .invalid
     private var gifFrameCount: Int = 0
+    private var gifLimitNotified = false
     private let maxGIFFrames = 360 // ~30 seconds at 12fps safety limit
 
     init(
@@ -919,12 +965,14 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
                 self.micInput = mInput
             }
 
-            writer.startWriting()
+            guard writer.startWriting() else {
+                throw writer.error ?? NSError(domain: "LumiShot", code: -5, userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法初始化 MP4 写入器", "Failed to initialize MP4 writer")])
+            }
             self.assetWriter = writer
         } else {
             // Initialize streaming GIF destination immediately so frames don't accumulate in RAM
             guard let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, UTType.gif.identifier as CFString, 0, nil) else {
-                throw NSError(domain: "LumiShot", code: -4, userInfo: [NSLocalizedDescriptionKey: "无法创建 GIF 文件"])
+                throw NSError(domain: "LumiShot", code: -4, userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法创建 GIF 文件", "Failed to create GIF file")])
             }
             let fileProps: [String: Any] = [
                 kCGImagePropertyGIFDictionary as String: [
@@ -932,45 +980,96 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
                 ]
             ]
             CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
-            let delay = 1.0 / Double(max(1, fps))
-            let frameProps: [String: Any] = [
-                kCGImagePropertyGIFDictionary as String: [
-                    kCGImagePropertyGIFUnclampedDelayTime as String: delay,
-                    kCGImagePropertyGIFDelayTime as String: delay
-                ]
-            ]
             self.gifDestination = dest
-            self.gifFrameProperties = frameProps as CFDictionary
             self.gifFrameCount = 0
         }
     }
 
     func setPaused(_ paused: Bool) {
-        lock.lock()
-        isPaused = paused
-        if !paused {
-            // Reset pauseStartPTS on next sample
+        lock.withLock {
+            isPaused = paused
+            if paused && format == .gif {
+                // Flush pending GIF frame with default frame duration so paused time isn't baked into GIF timing
+                flushPendingGIFFrameLocked(delay: 1.0 / Double(max(1, fps)))
+            }
         }
-        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let alreadyFinished = lock.withLock { isFinished }
+        guard !alreadyFinished else { return }
+        onStreamStoppedWithError?(error)
+    }
+
+    private func makeGIFFrameProperties(delay: Double) -> CFDictionary {
+        let clamped = min(max(delay, 0.04), 3.0)
+        return [
+            kCGImagePropertyGIFDictionary as String: [
+                kCGImagePropertyGIFUnclampedDelayTime as String: clamped,
+                kCGImagePropertyGIFDelayTime as String: clamped
+            ]
+        ] as CFDictionary
+    }
+
+    private func flushPendingGIFFrameLocked(delay: Double) {
+        guard let dest = gifDestination, let frame = pendingGIFFrame else { return }
+        CGImageDestinationAddImage(dest, frame, makeGIFFrameProperties(delay: delay))
+        gifFrameCount += 1
+        pendingGIFFrame = nil
+        pendingGIFPTS = .invalid
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard sampleBuffer.isValid else { return }
 
+        var shouldNotifyGIFLimit = false
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            if shouldNotifyGIFLimit {
+                onGIFFrameLimitReached?()
+            }
+        }
         guard !isFinished else { return }
 
         if format == .gif {
-            guard type == .screen, !isPaused, gifFrameCount < maxGIFFrames, let dest = gifDestination else { return }
+            guard type == .screen, !isPaused, let _ = gifDestination else { return }
             guard let statusRaw = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first?[.status] as? Int,
                   SCFrameStatus(rawValue: statusRaw) == .complete else { return }
+
+            if gifFrameCount >= maxGIFFrames {
+                if !gifLimitNotified {
+                    gifLimitNotified = true
+                    shouldNotifyGIFLimit = true
+                }
+                return
+            }
+
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             autoreleasepool {
                 if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                     let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
                     if let cgImg = ciContext.createCGImage(ciImg, from: ciImg.extent) {
-                        CGImageDestinationAddImage(dest, cgImg, gifFrameProperties)
-                        gifFrameCount += 1
+                        if pendingGIFFrame != nil {
+                            let defaultDelay = 1.0 / Double(max(1, fps))
+                            let actualDelay: Double
+                            if pts.isValid && pendingGIFPTS.isValid {
+                                let delta = CMTimeGetSeconds(CMTimeSubtract(pts, pendingGIFPTS))
+                                actualDelay = (delta.isFinite && delta > 0.01) ? delta : defaultDelay
+                            } else {
+                                actualDelay = defaultDelay
+                            }
+                            flushPendingGIFFrameLocked(delay: actualDelay)
+                        }
+                        if gifFrameCount >= maxGIFFrames {
+                            if !gifLimitNotified {
+                                gifLimitNotified = true
+                                shouldNotifyGIFLimit = true
+                            }
+                        } else {
+                            pendingGIFFrame = cgImg
+                            pendingGIFPTS = pts
+                        }
                     }
                 }
             }
@@ -994,11 +1093,13 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
         guard pts.isValid else { return }
 
         if isPaused {
-            if !pauseStartPTS.isValid {
+            if type == .screen, !pauseStartPTS.isValid {
                 pauseStartPTS = pts
             }
             return
         } else if pauseStartPTS.isValid {
+            // Anchor pause duration strictly to video PTS so audio/video pause offsets stay aligned
+            guard type == .screen else { return }
             let delta = CMTimeSubtract(pts, pauseStartPTS)
             if delta.isValid && delta > .zero {
                 totalPausedDuration = CMTimeAdd(totalPausedDuration, delta)
@@ -1017,19 +1118,27 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
         let adjustedPTS = CMTimeSubtract(CMTimeSubtract(pts, firstPTS), totalPausedDuration)
         guard adjustedPTS >= .zero else { return }
 
-        guard let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
-
+        // Enforce strict per-track monotonic PTS to prevent AVAssetWriter from entering .failed state
         if type == .screen {
-            if let vIn = videoInput, vIn.isReadyForMoreMediaData {
-                vIn.append(retimed)
+            if lastVideoPTS.isValid && adjustedPTS <= lastVideoPTS { return }
+            guard let vIn = videoInput, vIn.isReadyForMoreMediaData,
+                  let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
+            if vIn.append(retimed) {
+                lastVideoPTS = adjustedPTS
             }
         } else if type == .audio {
-            if let aIn = audioInput, aIn.isReadyForMoreMediaData {
-                aIn.append(retimed)
+            if lastAudioPTS.isValid && adjustedPTS <= lastAudioPTS { return }
+            guard let aIn = audioInput, aIn.isReadyForMoreMediaData,
+                  let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
+            if aIn.append(retimed) {
+                lastAudioPTS = adjustedPTS
             }
         } else if #available(macOS 15.0, *), type == .microphone {
-            if let mIn = micInput, mIn.isReadyForMoreMediaData {
-                mIn.append(retimed)
+            if lastMicPTS.isValid && adjustedPTS <= lastMicPTS { return }
+            guard let mIn = micInput, mIn.isReadyForMoreMediaData,
+                  let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
+            if mIn.append(retimed) {
+                lastMicPTS = adjustedPTS
             }
         }
     }
@@ -1037,9 +1146,13 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
     private func snapshotFinishState() -> (gifDest: CGImageDestination?, gifCount: Int, writer: AVAssetWriter?, started: Bool) {
         lock.withLock {
             isFinished = true
+            if format == .gif {
+                flushPendingGIFFrameLocked(delay: 1.0 / Double(max(1, fps)))
+            }
             let dest = gifDestination
             let count = gifFrameCount
             gifDestination = nil
+            pendingGIFFrame = nil
             return (dest, count, assetWriter, sessionStarted)
         }
     }

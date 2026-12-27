@@ -11,6 +11,7 @@ public final class BeautifyWindowController: NSWindowController {
     private let sourceImage: CGImage
     private var config = BeautifyConfig()
     private var renderedImage: CGImage?
+    private var closeObserver: NSObjectProtocol?
 
     private let previewImageView = NSImageView()
     private let paddingSlider = NSSlider(value: 64, minValue: 16, maxValue: 140, target: nil, action: nil)
@@ -23,18 +24,28 @@ public final class BeautifyWindowController: NSWindowController {
     public static func present(cgImage: CGImage) {
         let controller = BeautifyWindowController(cgImage: cgImage)
         openControllers.append(controller)
-        NotificationCenter.default.addObserver(
+        controller.closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: controller.window,
             queue: .main
         ) { _ in
             Task { @MainActor in
+                if let obs = controller.closeObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    controller.closeObserver = nil
+                }
                 openControllers.removeAll(where: { $0 === controller })
             }
         }
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    deinit {
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     private init(cgImage: CGImage) {

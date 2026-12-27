@@ -20,17 +20,17 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
 
     public var label: String {
         switch self {
-        case .none: return "选择 / 移动标注"
-        case .rectangle: return "矩形"
-        case .ellipse: return "椭圆"
-        case .arrow: return "箭头"
-        case .line: return "直线"
-        case .freehand: return "画笔"
-        case .highlighter: return "荧光笔"
-        case .mosaic: return "马赛克"
-        case .blur: return "高斯模糊"
-        case .counter: return "序号"
-        case .text: return "文字"
+        case .none: return L10n.tr("选择 / 移动标注 (V)", "Select / Move (V)")
+        case .rectangle: return L10n.tr("矩形 (R)", "Rectangle (R)")
+        case .ellipse: return L10n.tr("椭圆 (E)", "Ellipse (E)")
+        case .arrow: return L10n.tr("箭头 (A)", "Arrow (A)")
+        case .line: return L10n.tr("直线 (L)", "Line (L)")
+        case .freehand: return L10n.tr("画笔 (P)", "Freehand (P)")
+        case .highlighter: return L10n.tr("荧光笔 (H)", "Highlighter (H)")
+        case .mosaic: return L10n.tr("马赛克 (M)", "Mosaic (M)")
+        case .blur: return L10n.tr("高斯模糊 (B)", "Gaussian Blur (B)")
+        case .counter: return L10n.tr("序号 (N)", "Step Counter (N)")
+        case .text: return L10n.tr("文字 (T)", "Text (T)")
         }
     }
 
@@ -140,6 +140,77 @@ public struct AnnotationItem: Identifiable, Equatable {
             points[i].x += dx
             points[i].y += dy
         }
+    }
+}
+
+/// Snapshot-based Undo/Redo stack for all annotation edits (add, delete, move, resize, restyle, text edit).
+public struct AnnotationHistory {
+    public private(set) var items: [AnnotationItem] = []
+    private var undoStack: [[AnnotationItem]] = []
+    private var redoStack: [[AnnotationItem]] = []
+    private let maxDepth: Int
+
+    public init(maxDepth: Int = 80) {
+        self.maxDepth = maxDepth
+    }
+
+    public var canUndo: Bool { !undoStack.isEmpty }
+    public var canRedo: Bool { !redoStack.isEmpty }
+
+    /// Records the current `items` snapshot before mutating.
+    public mutating func recordSnapshot() {
+        if undoStack.last == items { return }
+        undoStack.append(items)
+        if undoStack.count > maxDepth {
+            undoStack.removeFirst()
+        }
+        redoStack.removeAll()
+    }
+
+    public mutating func append(_ item: AnnotationItem) {
+        recordSnapshot()
+        items.append(item)
+    }
+
+    @discardableResult
+    public mutating func remove(id: UUID) -> AnnotationItem? {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
+        recordSnapshot()
+        return items.remove(at: idx)
+    }
+
+    public mutating func mutate(id: UUID, recordUndo: Bool = true, _ body: (inout AnnotationItem) -> Void) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        if recordUndo {
+            recordSnapshot()
+        }
+        body(&items[idx])
+    }
+
+    @discardableResult
+    public mutating func undo() -> Bool {
+        guard let previous = undoStack.popLast() else { return false }
+        redoStack.append(items)
+        items = previous
+        return true
+    }
+
+    @discardableResult
+    public mutating func redo() -> Bool {
+        guard let next = redoStack.popLast() else { return false }
+        undoStack.append(items)
+        items = next
+        return true
+    }
+
+    public mutating func reset() {
+        items.removeAll()
+        undoStack.removeAll()
+        redoStack.removeAll()
+    }
+
+    public var nextCounterNumber: Int {
+        (items.filter { $0.tool == .counter }.map { $0.counterNumber }.max() ?? 0) + 1
     }
 }
 
@@ -351,9 +422,7 @@ public enum AnnotationRenderer {
             let size = max(24, item.lineWidth * 6.5)
             return CGRect(x: item.startPoint.x - size / 2, y: item.startPoint.y - size / 2, width: size, height: size)
         case .text:
-            let nsStr = item.text as NSString
-            let font = NSFont.systemFont(ofSize: item.fontSize, weight: .semibold)
-            let sz = nsStr.size(withAttributes: [.font: font])
+            let sz = measureMultilineTextSize(item.text, fontSize: item.fontSize)
             if item.hasTextBackground {
                 return CGRect(x: item.startPoint.x - 8, y: item.startPoint.y - 4, width: sz.width + 16, height: sz.height + 8)
             }
@@ -509,6 +578,46 @@ public enum AnnotationRenderer {
         )
     }
 
+    /// Constrains an end point when Shift is held:
+    /// - rectangle / ellipse / rectangular mask -> 1:1 square
+    /// - line / arrow -> snap angle to nearest 45° increment
+    public static func constrainedEndPoint(from start: CGPoint, to end: CGPoint, tool: AnnotationTool) -> CGPoint {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        switch tool {
+        case .rectangle, .ellipse, .mosaic, .blur:
+            let side = max(abs(dx), abs(dy))
+            return CGPoint(
+                x: start.x + (dx >= 0 ? side : -side),
+                y: start.y + (dy >= 0 ? side : -side)
+            )
+        case .line, .arrow:
+            let length = hypot(dx, dy)
+            guard length > 0.5 else { return end }
+            let angle = atan2(dy, dx)
+            let snapped = (angle / (.pi / 4.0)).rounded() * (.pi / 4.0)
+            return CGPoint(
+                x: start.x + cos(snapped) * length,
+                y: start.y + sin(snapped) * length
+            )
+        default:
+            return end
+        }
+    }
+
+    public static func measureMultilineTextSize(_ text: String, fontSize: CGFloat) -> CGSize {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let lines = text.components(separatedBy: .newlines)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading) + 3
+        var maxW: CGFloat = 0
+        for line in lines {
+            let w = (line as NSString).size(withAttributes: [.font: font]).width
+            if w > maxW { maxW = w }
+        }
+        let totalH = max(lineHeight, CGFloat(max(1, lines.count)) * lineHeight)
+        return CGSize(width: max(16, ceil(maxW)), height: ceil(totalH))
+    }
+
     private static func distanceFromPointToSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
         let dx = b.x - a.x
         let dy = b.y - a.y
@@ -624,18 +733,20 @@ public enum AnnotationRenderer {
     }
 
     private static func drawText(_ text: String, at point: CGPoint, fontSize: CGFloat, color: RGBAColor, hasBackground: Bool, in ctx: CGContext) {
-        let nsStr = text as NSString
         let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let lines = text.components(separatedBy: .newlines)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading) + 3
+        let totalSize = measureMultilineTextSize(text, fontSize: fontSize)
 
+        let attrs: [NSAttributedString.Key: Any]
         if hasBackground {
-            let textSize = nsStr.size(withAttributes: [.font: font])
             let padX: CGFloat = 8
             let padY: CGFloat = 4
             let pillRect = CGRect(
                 x: point.x - padX,
                 y: point.y - padY,
-                width: textSize.width + padX * 2,
-                height: textSize.height + padY * 2
+                width: totalSize.width + padX * 2,
+                height: totalSize.height + padY * 2
             )
             let path = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             ctx.setFillColor(color.cgColor)
@@ -643,29 +754,31 @@ public enum AnnotationRenderer {
             ctx.fillPath()
 
             let fgColor: NSColor = (color == .white || color == .yellow) ? .black : .white
-            let attrs: [NSAttributedString.Key: Any] = [
+            attrs = [
                 .font: font,
                 .foregroundColor: fgColor
             ]
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-            nsStr.draw(at: point, withAttributes: attrs)
-            NSGraphicsContext.restoreGraphicsState()
         } else {
             let shadow = NSShadow()
             shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
             shadow.shadowOffset = NSSize(width: 0, height: -1)
             shadow.shadowBlurRadius = 2.0
 
-            let attrs: [NSAttributedString.Key: Any] = [
+            attrs = [
                 .font: font,
                 .foregroundColor: color.nsColor,
                 .shadow: shadow
             ]
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-            nsStr.draw(at: point, withAttributes: attrs)
-            NSGraphicsContext.restoreGraphicsState()
         }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        // AppKit non-flipped Y grows upward: first line draws at top of block
+        let count = lines.count
+        for (i, line) in lines.enumerated() {
+            let lineY = point.y + CGFloat(count - 1 - i) * lineHeight
+            (line as NSString).draw(at: CGPoint(x: point.x, y: lineY), withAttributes: attrs)
+        }
+        NSGraphicsContext.restoreGraphicsState()
     }
 }

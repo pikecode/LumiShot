@@ -8,7 +8,7 @@ public final class UpdateChecker {
     public static let shared = UpdateChecker()
 
     public static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.2"
     }()
 
     private let releasesAPIURL = URL(string: "https://api.github.com/repos/pikecode/LumiShot/releases/latest")!
@@ -30,7 +30,7 @@ public final class UpdateChecker {
 
     public func checkForUpdates(silentIfLatest: Bool = false) {
         if !silentIfLatest {
-            FloatingHUDToast.show("正在检查更新...", icon: "arrow.triangle.2.circlepath", duration: 1.4)
+            FloatingHUDToast.show(L10n.tr("正在检查更新...", "Checking for updates..."), icon: "arrow.triangle.2.circlepath", duration: 1.4)
         }
 
         var request = URLRequest(url: releasesAPIURL)
@@ -60,10 +60,13 @@ public final class UpdateChecker {
                         self.showUpdateAvailableAlert(release: release)
                     } else if !silentIfLatest {
                         let alert = NSAlert()
-                        alert.messageText = "当前已是最新版本"
-                        alert.informativeText = "LumiShot v\(Self.currentVersion) 已是最新版本（GitHub 最新版：\(remoteVer)）。"
+                        alert.messageText = L10n.tr("当前已是最新版本", "You're Up to Date")
+                        alert.informativeText = L10n.tr(
+                            "LumiShot v\(Self.currentVersion) 已是最新版本（GitHub 最新版：\(remoteVer)）。",
+                            "LumiShot v\(Self.currentVersion) is the latest version (GitHub latest: \(remoteVer))."
+                        )
                         alert.alertStyle = .informational
-                        alert.addButton(withTitle: "好")
+                        alert.addButton(withTitle: L10n.tr("好", "OK"))
                         NSApp.activate(ignoringOtherApps: true)
                         alert.runModal()
                     }
@@ -80,20 +83,25 @@ public final class UpdateChecker {
 
     private func showUpdateAvailableAlert(release: GitHubRelease) {
         let alert = NSAlert()
-        alert.messageText = "发现新版本 \(release.tag_name)"
+        alert.messageText = L10n.tr("发现新版本 \(release.tag_name)", "Update Available: \(release.tag_name)")
         let summary = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let clipped = summary.count > 360 ? String(summary.prefix(360)) + "..." : summary
-        alert.informativeText = "当前版本：v\(Self.currentVersion)\n最新版本：\(release.tag_name)\n\n" + (clipped.isEmpty ? "包含新功能与优化改进。" : clipped)
+        alert.informativeText = L10n.tr(
+            "当前版本：v\(Self.currentVersion)\n最新版本：\(release.tag_name)\n\n" + (clipped.isEmpty ? "包含新功能与优化改进。" : clipped),
+            "Current: v\(Self.currentVersion)\nLatest: \(release.tag_name)\n\n" + (clipped.isEmpty ? "Includes new features and improvements." : clipped)
+        )
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "前往下载")
-        alert.addButton(withTitle: "稍后提醒")
+        alert.addButton(withTitle: L10n.tr("前往下载", "Download"))
+        alert.addButton(withTitle: L10n.tr("稍后提醒", "Later"))
 
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             if let dmgAsset = release.assets?.first(where: { $0.name.hasSuffix(".dmg") }),
-               let url = URL(string: dmgAsset.browser_download_url) {
+               let url = URL(string: dmgAsset.browser_download_url),
+               SemanticVersionComparator.isTrustedReleaseURL(url) {
                 NSWorkspace.shared.open(url)
-            } else if let url = URL(string: release.html_url) {
+            } else if let url = URL(string: release.html_url),
+                      SemanticVersionComparator.isTrustedReleaseURL(url) {
                 NSWorkspace.shared.open(url)
             } else {
                 NSWorkspace.shared.open(releasesWebURL)
@@ -103,11 +111,14 @@ public final class UpdateChecker {
 
     private func showCheckFailedAlert(reason: String) {
         let alert = NSAlert()
-        alert.messageText = "检查更新失败"
-        alert.informativeText = "无法连接 GitHub Releases：\(reason)\n\n你也可以直接访问 Releases 页面手动查看。"
+        alert.messageText = L10n.tr("检查更新失败", "Update Check Failed")
+        alert.informativeText = L10n.tr(
+            "无法连接 GitHub Releases：\(reason)\n\n你也可以直接访问 Releases 页面手动查看。",
+            "Could not reach GitHub Releases: \(reason)\n\nYou can also open the Releases page manually."
+        )
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "打开 Releases 页面")
-        alert.addButton(withTitle: "关闭")
+        alert.addButton(withTitle: L10n.tr("打开 Releases 页面", "Open Releases Page"))
+        alert.addButton(withTitle: L10n.tr("关闭", "Close"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             NSWorkspace.shared.open(releasesWebURL)

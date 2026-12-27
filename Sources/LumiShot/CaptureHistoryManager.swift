@@ -42,38 +42,52 @@ public final class CaptureHistoryManager {
         loadFromDisk()
     }
 
-    public func record(cgImage: CGImage, sourceLabel: String) {
+    public var historyDirectoryURL: URL { historyDir }
+
+    /// Records a capture in history asynchronously so PNG encoding & disk I/O never stall the main thread.
+    public func record(cgImage: CGImage, sourceLabel: String, pngData: Data? = nil) {
         let id = UUID()
         let fileName = "\(id.uuidString).png"
-        let fileURL = historyDir.appendingPathComponent(fileName)
+        let dir = historyDir
+        let fileURL = dir.appendingPathComponent(fileName)
+        let width = cgImage.width
+        let height = cgImage.height
+        let createdAt = Date()
 
-        guard let data = ImageIOHelper.encodeImage(cgImage: cgImage, format: .png) else { return }
-        do {
-            try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            return
+        Task.detached(priority: .utility) { [weak self] in
+            let encoded = pngData ?? ImageIOHelper.encodeImage(cgImage: cgImage, format: .png)
+            guard let data = encoded else { return }
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try data.write(to: fileURL, options: .atomic)
+            } catch {
+                return
+            }
+
+            let entry = CaptureHistoryEntry(
+                id: id,
+                createdAt: createdAt,
+                width: width,
+                height: height,
+                sourceLabel: sourceLabel,
+                fileName: fileName
+            )
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.entries.insert(entry, at: 0)
+
+                // Trim old items & remove files + cached thumbs
+                while self.entries.count > self.maxEntries {
+                    let removed = self.entries.removeLast()
+                    try? FileManager.default.removeItem(at: self.fileURL(for: removed))
+                    self.evictCache(for: removed.id)
+                }
+
+                self.saveIndex()
+                NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
+            }
         }
-
-        let entry = CaptureHistoryEntry(
-            id: id,
-            createdAt: Date(),
-            width: cgImage.width,
-            height: cgImage.height,
-            sourceLabel: sourceLabel,
-            fileName: fileName
-        )
-        entries.insert(entry, at: 0)
-
-        // Trim old items & remove files + cached thumbs
-        while entries.count > maxEntries {
-            let removed = entries.removeLast()
-            try? FileManager.default.removeItem(at: self.fileURL(for: removed))
-            evictCache(for: removed.id)
-        }
-
-        saveIndex()
-        NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
     }
 
     public func fileURL(for entry: CaptureHistoryEntry) -> URL {
@@ -172,7 +186,7 @@ public final class CaptureHistoryWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "LumiShot 截图历史"
+        win.title = L10n.tr("LumiShot 截图历史", "LumiShot Capture History")
         win.minSize = NSSize(width: 520, height: 360)
         win.center()
         win.isReleasedWhenClosed = false
@@ -249,8 +263,17 @@ public final class CaptureHistoryWindowController: NSWindowController {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         header.addArrangedSubview(spacer)
 
+        let openFolderBtn = ActionButton()
+        openFolderBtn.title = L10n.tr("打开目录", "Open Folder")
+        openFolderBtn.bezelStyle = .rounded
+        openFolderBtn.controlSize = .small
+        openFolderBtn.onClick = {
+            NSWorkspace.shared.open(CaptureHistoryManager.shared.historyDirectoryURL)
+        }
+        header.addArrangedSubview(openFolderBtn)
+
         let clearBtn = ActionButton()
-        clearBtn.title = "清空全部历史"
+        clearBtn.title = L10n.tr("清空全部历史", "Clear All")
         clearBtn.bezelStyle = .rounded
         clearBtn.controlSize = .small
         clearBtn.onClick = {
@@ -300,11 +323,15 @@ public final class CaptureHistoryWindowController: NSWindowController {
             v.removeFromSuperview()
         }
 
+        window?.title = L10n.tr("LumiShot 截图历史", "LumiShot Capture History")
         let entries = CaptureHistoryManager.shared.entries
-        countLabel.stringValue = "保留最近 \(entries.count) / 20 条截图记录"
+        countLabel.stringValue = L10n.tr("保留最近 \(entries.count) / 20 条截图记录", "Keeping \(entries.count) / 20 recent captures")
 
         if entries.isEmpty {
-            let empty = NSTextField(labelWithString: "暂无截图历史。按下 ⌥A 截一张图就会自动保存在这里，再也不怕剪贴板被覆盖。")
+            let empty = NSTextField(labelWithString: L10n.tr(
+                "暂无截图历史。按下 ⌥A 截一张图就会自动保存在这里，再也不怕剪贴板被覆盖。",
+                "No capture history yet. Press ⌥A to take a screenshot and it will be saved here automatically."
+            ))
             empty.font = NSFont.systemFont(ofSize: 13)
             empty.textColor = .secondaryLabelColor
             listStack.addArrangedSubview(empty)
@@ -375,13 +402,13 @@ public final class CaptureHistoryWindowController: NSWindowController {
         btnRow.orientation = .horizontal
         btnRow.spacing = 6
 
-        btnRow.addArrangedSubview(makeSmallButton("复制") {
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("复制", "Copy")) {
             if let img = CaptureHistoryManager.shared.loadCGImage(for: entry) {
                 ImageIOHelper.copyToPasteboard(cgImage: img)
-                FloatingHUDToast.show("已重新复制到剪贴板")
+                FloatingHUDToast.show(L10n.tr("已重新复制到剪贴板", "Copied to clipboard"))
             }
         })
-        btnRow.addArrangedSubview(makeSmallButton("贴图") {
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("贴图", "Pin")) {
             if let img = CaptureHistoryManager.shared.loadCGImage(for: entry) {
                 let scale = NSScreen.main?.backingScaleFactor ?? 2.0
                 let w = min(560, max(100, CGFloat(img.width) / scale))
@@ -390,7 +417,7 @@ public final class CaptureHistoryWindowController: NSWindowController {
                 PinWindowManager.shared.pin(cgImage: img, at: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h))
             }
         })
-        btnRow.addArrangedSubview(makeSmallButton("美化") {
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("美化", "Beautify")) {
             if let img = CaptureHistoryManager.shared.loadCGImage(for: entry) {
                 BeautifyWindowController.present(cgImage: img)
             }
@@ -400,23 +427,23 @@ public final class CaptureHistoryWindowController: NSWindowController {
                 Task {
                     if let text = try? await OCRService.recognizeText(in: img), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         await MainActor.run {
-                            TextResultWindowController.present(title: "OCR 文字识别结果", text: text, previewImage: img)
+                            TextResultWindowController.present(title: L10n.tr("OCR 文字识别结果", "OCR Result"), text: text, previewImage: img)
                         }
                     } else {
                         await MainActor.run {
-                            FloatingHUDToast.show("未识别到文字", icon: "exclamationmark.circle")
+                            FloatingHUDToast.show(L10n.tr("未识别到文字", "No text detected"), icon: "exclamationmark.circle")
                         }
                     }
                 }
             }
         })
-        btnRow.addArrangedSubview(makeSmallButton("保存") {
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("保存", "Save")) {
             if let img = CaptureHistoryManager.shared.loadCGImage(for: entry),
                let url = ImageIOHelper.saveWithDialog(cgImage: img) {
-                FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+                FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
             }
         })
-        btnRow.addArrangedSubview(makeSmallButton("删除") {
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("删除", "Delete")) {
             CaptureHistoryManager.shared.delete(entry: entry)
         })
 

@@ -163,6 +163,35 @@ do {
     expect(AnnotationRenderer.hitTest(point: CGPoint(x: 50, y: 50), item: rectBlur), "HitTest detects interior of rectangular mask")
     AnnotationRenderer.applyHandleDrag(item: &rectBlur, handle: .topRight, to: CGPoint(x: 150, y: 110))
     expect(rectBlur.endPoint == CGPoint(x: 150, y: 110), "Corner handle drag resizes rectangular mask")
+
+    // Shift-constrained shapes (1:1 square & 45-degree arrow snap)
+    let sqEnd = AnnotationRenderer.constrainedEndPoint(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 90, y: 40), tool: .rectangle)
+    expect(abs((sqEnd.x - 10) - (sqEnd.y - 10)) < 0.01 && abs(sqEnd.x - 90) < 0.01, "Shift-constrained rectangle snaps to 1:1 square")
+    let arrowSnap = AnnotationRenderer.constrainedEndPoint(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 10), tool: .arrow)
+    expect(abs(arrowSnap.y) < 0.01 && arrowSnap.x > 99, "Shift-constrained arrow snaps near-horizontal to 0 degrees")
+
+    // Multiline text bounding box & rendering
+    let multiline = AnnotationItem(tool: .text, startPoint: CGPoint(x: 20, y: 30), text: "Line 1\nLine 2\nLine 3", fontSize: 16, color: .blue, hasTextBackground: true)
+    let singleLine = AnnotationItem(tool: .text, startPoint: CGPoint(x: 20, y: 30), text: "Line 1", fontSize: 16, color: .blue, hasTextBackground: true)
+    expect(AnnotationRenderer.boundingRect(of: multiline).height > AnnotationRenderer.boundingRect(of: singleLine).height * 2.0, "Multiline text expands bounding box vertically")
+    let mlRendered = AnnotationRenderer.renderFinalImage(baseImage: base, selectionSize: CGSize(width: 240, height: 150), annotations: [multiline])
+    expect(mlRendered != nil && mlRendered?.width == 240, "Multiline text renders cleanly")
+
+    // Snapshot-based AnnotationHistory (add, mutate, delete, undo delete, redo delete)
+    var hist = AnnotationHistory()
+    let a1 = AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 10, y: 10), endPoint: CGPoint(x: 50, y: 50), color: .red)
+    let a2 = AnnotationItem(tool: .counter, startPoint: CGPoint(x: 80, y: 80), color: .blue, counterNumber: 1)
+    hist.append(a1)
+    hist.append(a2)
+    expect(hist.items.count == 2 && hist.nextCounterNumber == 2, "AnnotationHistory appends items and tracks next counter")
+    hist.mutate(id: a1.id) { $0.color = .green }
+    expect(hist.items.first?.color == .green, "AnnotationHistory mutates item color")
+    hist.remove(id: a1.id)
+    expect(hist.items.count == 1 && hist.items.first?.id == a2.id, "AnnotationHistory removes specific item")
+    expect(hist.undo() && hist.items.count == 2 && hist.items.first?.color == .green, "Undo restores deleted item with mutated color")
+    expect(hist.undo() && hist.items.first?.color == .red, "Second undo reverts color mutation")
+    expect(hist.redo() && hist.items.first?.color == .green, "Redo reapplies color mutation")
+    expect(hist.redo() && hist.items.count == 1, "Second redo reapplies deletion")
 }
 
 // 2b. Vertical Image Cropper + GIF Writer
@@ -211,12 +240,24 @@ do {
     expect(out != nil && (out?.width ?? 0) > 300 && (out?.height ?? 0) > 200, "Beautify renderer expands canvas with gradient, padding and window chrome")
 }
 
-// 4. Semantic Version Comparator
+// 4. Semantic Version Comparator, Trusted Release URL & Bilingual L10n
 do {
     expect(SemanticVersionComparator.isNewer(remote: "v1.1.0", than: "1.0.0"), "v1.1.0 is newer than 1.0.0")
     expect(SemanticVersionComparator.isNewer(remote: "1.10.0", than: "1.2.9"), "1.10.0 is newer than 1.2.9")
     expect(!SemanticVersionComparator.isNewer(remote: "v1.1.0", than: "1.1.0"), "v1.1.0 is not newer than 1.1.0")
     expect(!SemanticVersionComparator.isNewer(remote: "v1.0.9", than: "1.1.0"), "v1.0.9 is not newer than 1.1.0")
+
+    expect(SemanticVersionComparator.isTrustedReleaseURL(URL(string: "https://github.com/pikecode/LumiShot/releases")!), "HTTPS GitHub release URL is trusted")
+    expect(SemanticVersionComparator.isTrustedReleaseURL(URL(string: "https://objects.githubusercontent.com/file.dmg")!), "HTTPS GitHub CDN URL is trusted")
+    expect(!SemanticVersionComparator.isTrustedReleaseURL(URL(string: "http://github.com/pikecode/LumiShot")!), "Non-HTTPS URL is rejected")
+    expect(!SemanticVersionComparator.isTrustedReleaseURL(URL(string: "https://evil.example.com/LumiShot.dmg")!), "Untrusted host URL is rejected")
+
+    let savedLang = L10n.currentLanguage
+    defer { L10n.currentLanguage = savedLang }
+    L10n.currentLanguage = .zhHans
+    expect(L10n.tr("设置", "Settings") == "设置", "L10n returns Chinese when zhHans selected")
+    L10n.currentLanguage = .en
+    expect(L10n.tr("设置", "Settings") == "Settings", "L10n returns English when en selected")
 }
 
 // 5. Scrolling Stitcher (Standard Document + Thumbnail)
@@ -252,6 +293,33 @@ do {
     let finalImg = stitcher.makeStitchedImage()
     let expectedH = 320 + 290 // 610
     expect(finalImg != nil && abs((finalImg?.height ?? 0) - expectedH) <= 6, "Sticky-bar stitched height \(finalImg?.height ?? 0) matches expected \(expectedH)")
+}
+
+// 7. Scrolling Stitcher Thread Safety (Concurrent append + thumbnail + read)
+do {
+    let stitcher = ImageStitcher()
+    let group = DispatchGroup()
+    let frames = [0, 120, 240, 360].map { makeSyntheticImage(width: 200, height: 260, yOffset: $0) }
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        for f in frames {
+            stitcher.appendFrame(f)
+        }
+        group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        for _ in 0..<20 {
+            _ = stitcher.currentSize
+            _ = stitcher.makePreviewThumbnail(maxWidth: 120)
+        }
+        group.leave()
+    }
+    group.wait()
+    let img = stitcher.makeStitchedImage()
+    expect(img != nil && (img?.height ?? 0) >= 260, "Thread-safe ImageStitcher survives concurrent reads/writes cleanly")
+    stitcher.reset()
+    expect(stitcher.currentSize == .zero && stitcher.acceptedFrameCount == 0, "ImageStitcher reset clears state cleanly")
 }
 
 print("\nSummary: \(passedCount) passed, \(failedCount) failed.")

@@ -23,4 +23,16 @@ public enum SemanticVersionComparator {
             .split(separator: "-").first.map(String.init) ?? ""
         return cleaned.split(separator: ".").compactMap { Int($0) }
     }
+
+    /// Validates that an update download/release URL uses HTTPS and points to a trusted GitHub host.
+    public static func isTrustedReleaseURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+            || host.hasSuffix(".githubusercontent.com")
+    }
 }

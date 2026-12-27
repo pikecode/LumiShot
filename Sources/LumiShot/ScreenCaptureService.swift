@@ -152,8 +152,25 @@ public final class ScreenCaptureService {
         return (snapshots, detectedWindows)
     }
 
-    /// Captures a single region in AppKit global coordinates (used by scrolling capture).
-    public func captureRegion(appKitRect: CGRect, excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier) async throws -> CGImage? {
+    /// Cached region capture session for scrolling screenshots so SCShareableContent is queried once instead of 6x/sec.
+    public final class ScrollingRegionCaptureSession: @unchecked Sendable {
+        private let filter: SCContentFilter
+        private let config: SCStreamConfiguration
+
+        fileprivate init(filter: SCContentFilter, config: SCStreamConfiguration) {
+            self.filter = filter
+            self.config = config
+        }
+
+        public func captureFrame() async throws -> CGImage {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
+    }
+
+    public func makeScrollingRegionSession(
+        appKitRect: CGRect,
+        excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) async throws -> ScrollingRegionCaptureSession? {
         guard appKitRect.width >= 8, appKitRect.height >= 8 else { return nil }
 
         let targetCenter = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
@@ -190,7 +207,15 @@ public final class ScreenCaptureService {
         config.capturesAudio = false
         config.scalesToFit = false
 
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return ScrollingRegionCaptureSession(filter: filter, config: config)
+    }
+
+    /// Captures a single region in AppKit global coordinates.
+    public func captureRegion(appKitRect: CGRect, excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier) async throws -> CGImage? {
+        guard let session = try await makeScrollingRegionSession(appKitRect: appKitRect, excludingPID: excludingPID) else {
+            return nil
+        }
+        return try await session.captureFrame()
     }
 
     /// Crops a CGImage corresponding to a screen's full snapshot given a local rect in AppKit view coordinates (origin bottom-left of screen).

@@ -60,6 +60,7 @@ public enum OCRService {
 public final class TextResultWindowController: NSWindowController, NSTextViewDelegate {
     private static var openControllers: [TextResultWindowController] = []
 
+    private var closeObserver: NSObjectProtocol?
     private let textView = NSTextView()
     private let countLabel = NSTextField(labelWithString: "")
     private let copyButton = NSButton(title: "复制全部", target: nil, action: nil)
@@ -68,18 +69,28 @@ public final class TextResultWindowController: NSWindowController, NSTextViewDel
     public static func present(title: String, text: String, previewImage: CGImage? = nil) {
         let controller = TextResultWindowController(title: title, initialText: text)
         openControllers.append(controller)
-        NotificationCenter.default.addObserver(
+        controller.closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: controller.window,
             queue: .main
         ) { _ in
             Task { @MainActor in
+                if let obs = controller.closeObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    controller.closeObserver = nil
+                }
                 openControllers.removeAll(where: { $0 === controller })
             }
         }
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    deinit {
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     private init(title: String, initialText: String) {

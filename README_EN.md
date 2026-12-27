@@ -20,15 +20,15 @@
 
 ## Features
 
-- **Smart Region, Window & Delayed Capture**: Highlights windows under the cursor, supports **3s / 5s delayed capture**, multi-display mutual exclusion, active hotkey conflict detection, 8 resize handles, and 1px/10px arrow-key nudging.
+- **Smart Region, Window & Delayed Capture**: Highlights windows under the cursor, supports **3s / 5s delayed capture**, `Shift`-drag 1:1 square selection, multi-display mutual exclusion, active hotkey conflict detection, 8 resize handles, 1px/10px arrow-key nudging, **`⇧⌘S` quick save**, and optional **auto-save on copy**.
 - **Live Pixel Loupe & Color Picker**: 11×11 zoomed pixel grid, coordinates, and live HEX color readout—press `C` to copy the HEX color instantly.
-- **Editable Annotations & Dual Privacy Masking**: Rectangle, ellipse, arrow, line, freehand pen, highlighter, **pixel mosaic + smooth Gaussian blur** (brush or **rectangular mask** via toggle/`Shift`), auto-incrementing step counters, and **plain / badged text**. Click any existing annotation to move, **drag corner/endpoint handles to resize**, restyle, double-click text to re-edit, or press `Delete` to remove individually.
+- **Editable Annotations & Dual Privacy Masking**: Rectangle (`R`), ellipse (`E`), arrow (`A`), line (`L`), freehand (`P`), highlighter (`H`), **pixel mosaic (`M`) + smooth Gaussian blur (`B`)** (brush or **rectangular mask** via toggle/`Shift`), step counters (`N`), and **multiline (`Shift+Enter`) plain / badged text (`T`)**. Hold `Shift` for 1:1 shapes or 45° angle snapping; click any annotation to move, resize via corner/endpoint handles, restyle, double-click text to edit, or delete individually with full snapshot Undo/Redo (`⌘Z`/`⇧⌘Z`) and persistent style preferences.
 - **One-Click Beautify**: 8 curated gradient backgrounds, adjustable padding, corner radius, drop shadow, and optional dark/light macOS window chrome.
-- **Always-on-Top Pin Windows**: Float screenshots above all spaces. Drag to move, scroll to zoom (20%–500%), `Option + Scroll` to adjust opacity, double-click to copy, or right-click to Beautify / OCR / Save.
+- **Always-on-Top Pin Windows**: Float screenshots above all spaces (including full-res image files copied from Finder). Drag to move, scroll to zoom (20%–500%), `Option + Scroll` to adjust opacity, double-click to copy, or right-click to Beautify / OCR / Save.
 - **Offline OCR & QR Code Detection**: Powered by Apple's native Vision framework (Chinese + English, accurate offline recognition, one-click link opening).
 - **Scrolling Long Screenshots + Live Sidebar Preview + Quick Trim**: Automatically skips sticky headers/footers and duplicate frames, with a live side preview strip, fast-scroll warning, and top/bottom trim sliders in preview.
-- **Screen Recording (MP4 / GIF + Native System Audio + Presenter Effects)**: Region or fullscreen recording with an optional **3-2-1 countdown**, native system audio capture via ScreenCaptureKit, optional microphone capture (macOS 15+), optional **click ripples & keystroke overlay**, seamless pause/resume, and a **bottom-right draggable preview card** with **one-click MP4-to-GIF conversion**.
-- **Capture History, Launch at Login & Update Checker**: Keeps the last 20 captures locally so clipboard overwrites never lose screenshots; native macOS Launch at Login (`SMAppService`); built-in GitHub Releases update check.
+- **Screen Recording (MP4 / GIF + Native System Audio + Presenter Effects)**: Region or fullscreen recording with an optional **3-2-1 countdown**, live menu bar timer, native system audio capture via ScreenCaptureKit, optional microphone capture (macOS 15+), optional **click ripples & keystroke overlay**, seamless pause/resume, variable-delay GIF timing, and a **bottom-right draggable preview card** with **one-click MP4-to-GIF conversion**.
+- **Capture History, Bilingual UI, Launch at Login & Update Checker**: Background-saved last 20 captures, built-in Chinese/English language switching, single-instance protection, native Launch at Login, and GitHub Releases update check.
 
 ![LumiShot Beautify Showcase](docs/images/beautify-showcase.png)
 
@@ -73,7 +73,7 @@ cd LumiShot
 
 - **Screen & System Audio Recording** *(Required)*: Capturing screens, scrolling screenshots, and native system audio recording.
 - **Microphone** *(Optional)*: Only needed if you enable microphone recording.
-- **Accessibility** *(Optional)*: Only needed for Auto-Scroll in scrolling capture (manual scrolling works without it).
+- **Accessibility** *(Optional)*: Only needed for Auto-Scroll in scrolling capture or the recording keystroke overlay (manual scrolling and standard recording work without it).
 
 ---
 

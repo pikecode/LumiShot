@@ -12,6 +12,7 @@ public enum CaptureOverlayMode {
 public enum CaptureOverlayResult {
     case copied(CGImage, NSSize)
     case saved(CGImage, NSSize)
+    case quickSaved(CGImage, NSSize)
     case pinned(CGImage, CGRect)      // image + global AppKit frame
     case ocr(CGImage)
     case qrCode(CGImage)
@@ -55,18 +56,20 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var mouseLocation: CGPoint = .zero
     private var isMouseInside: Bool = false
 
-    // Annotation state
+    // Annotation state (persisted defaults + full snapshot Undo/Redo)
     private var activeTool: AnnotationTool = .none
-    private var activeColor: RGBAColor = .red
-    private var activeLineWidth: CGFloat = 3.0
-    private var activeTextHasBackground: Bool = true
-    private var activeRectMaskMode: Bool = false
-    private var annotations: [AnnotationItem] = []
-    private var redoStack: [AnnotationItem] = []
+    private var activeColor: RGBAColor
+    private var activeLineWidth: CGFloat
+    private var activeTextHasBackground: Bool
+    private var activeRectMaskMode: Bool
+    private var history = AnnotationHistory()
     private var currentAnnotation: AnnotationItem?
     private var selectedAnnotationID: UUID?
     private var editingExistingTextID: UUID?
-    private var nextCounterNumber: Int = 1
+    private var didRecordDragUndoSnapshot = false
+    private var isActivelyAdjustingSelection = false
+
+    private var annotations: [AnnotationItem] { history.items }
 
     // Cached cropped + mosaic + blur images for live preview
     private var cachedSelectionRectForEffects: CGRect = .zero
@@ -122,11 +125,21 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return DetectedWindowInfo(windowID: win.windowID, ownerName: win.ownerName, title: win.title, appKitFrame: local)
         }
 
+        let settings = AppSettingsStore.shared
+        self.activeColor = RGBAColor.palette[settings.lastAnnotationColorIndex]
+        self.activeLineWidth = settings.lastAnnotationLineWidth
+        self.activeTextHasBackground = settings.lastTextHasBackground
+        self.activeRectMaskMode = settings.lastRectMaskMode
+
         self.pixelReader = CGImagePixelReader(cgImage: snapshot.cgImage)
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         buildFloatingToolbars()
+    }
+
+    deinit {
+        toastTimer?.invalidate()
     }
 
     required init?(coder: NSCoder) {
@@ -335,10 +348,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func drawModeBanner(in ctx: CGContext) {
         let hint: String
         switch mode {
-        case .screenshot: hint = "拖拽框选区域或点击高亮窗口  •  按 C 复制色值  •  ESC 取消"
-        case .scrolling:  hint = "框选需要滚动长截图的区域  •  松开后进入滚动拼接  •  ESC 取消"
-        case .recording:  hint = "框选需要录屏的区域  •  松开后开始录制  •  ESC 取消"
-        case .quickOCR:   hint = "框选需要识别文字的区域  •  松开后自动离线 OCR  •  ESC 取消"
+        case .screenshot: hint = L10n.tr("拖拽框选区域或点击高亮窗口  •  按住 Shift 等比框选  •  按 C 复制色值  •  ESC 取消", "Drag to select or click a window  •  Hold Shift for square  •  Press C to copy HEX  •  ESC to cancel")
+        case .scrolling:  hint = L10n.tr("框选需要滚动长截图的区域  •  松开后进入滚动拼接  •  ESC 取消", "Select the scrollable area  •  Release to start stitching  •  ESC to cancel")
+        case .recording:  hint = L10n.tr("框选需要录屏的区域  •  松开后开始录制  •  ESC 取消", "Select the area to record  •  Release to start recording  •  ESC to cancel")
+        case .quickOCR:   hint = L10n.tr("框选需要识别文字的区域  •  松开后自动离线 OCR  •  ESC 取消", "Select the text region  •  Release for offline OCR  •  ESC to cancel")
         }
         let nsStr = hint as NSString
         let attrs: [NSAttributedString.Key: Any] = [
@@ -450,7 +463,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             ctx.setLineWidth(0.8)
             ctx.stroke(swatchRect)
 
-            let hexStr = "\(info.hex)  (C复制)" as NSString
+            let hexStr = L10n.tr("\(info.hex)  (C复制)", "\(info.hex) (C copy)") as NSString
             let hexAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
                 .foregroundColor: NSColor.white
@@ -581,11 +594,9 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                         startPoint: localPt,
                         lineWidth: activeLineWidth,
                         color: activeColor,
-                        counterNumber: nextCounterNumber
+                        counterNumber: history.nextCounterNumber
                     )
-                    nextCounterNumber += 1
-                    annotations.append(item)
-                    redoStack.removeAll()
+                    history.append(item)
                     needsDisplay = true
                     return
                 } else {
@@ -612,6 +623,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                let selItem = annotations.first(where: { $0.id == selID }) {
                 let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
                 if let annHandle = AnnotationRenderer.hitTestHandle(point: localPt, item: selItem) {
+                    didRecordDragUndoSnapshot = false
                     state = .resizingAnnotationHandle(id: selID, handle: annHandle)
                     return
                 }
@@ -620,6 +632,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             // Check selection resize handles
             if activeTool == .none, let handle = hitTestResizeHandle(at: pt) {
                 selectedAnnotationID = nil
+                isActivelyAdjustingSelection = true
                 state = .resizingSelection(handle: handle, startMouse: pt, initialRect: selectionRect)
                 hideToolbars()
                 return
@@ -635,6 +648,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                     if hit.tool == .text {
                         activeTextHasBackground = hit.hasTextBackground
                     }
+                    didRecordDragUndoSnapshot = false
                     state = .movingAnnotation(id: hit.id, lastLocalPoint: localPt)
                     refreshSubToolbarHighlights()
                     positionAndShowToolbars()
@@ -645,6 +659,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                         selectedAnnotationID = nil
                         positionAndShowToolbars()
                     }
+                    isActivelyAdjustingSelection = true
                     state = .movingSelection(startMouse: pt, initialRect: selectionRect)
                     hideToolbars()
                     return
@@ -668,9 +683,18 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let pt = clampToBounds(convert(event.locationInWindow, from: nil))
         mouseLocation = pt
 
+        let shiftPressed = event.modifierFlags.contains(.shift)
+
         switch state {
         case .draggingNew(let start):
-            selectionRect = AnnotationRenderer.normalizedRect(from: start, to: pt)
+            let effectiveEnd: CGPoint
+            if shiftPressed {
+                let constrained = AnnotationRenderer.constrainedEndPoint(from: start, to: pt, tool: .rectangle)
+                effectiveEnd = clampToBounds(constrained)
+            } else {
+                effectiveEnd = pt
+            }
+            selectionRect = AnnotationRenderer.normalizedRect(from: start, to: effectiveEnd)
             needsDisplay = true
 
         case .movingSelection(let startMouse, let initialRect):
@@ -688,10 +712,17 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         case .drawingAnnotation:
             guard var item = currentAnnotation else { return }
-            let localPt = CGPoint(
+            var localPt = CGPoint(
                 x: min(max(0, pt.x - selectionRect.minX), selectionRect.width),
                 y: min(max(0, pt.y - selectionRect.minY), selectionRect.height)
             )
+            if shiftPressed && (item.tool == .rectangle || item.tool == .ellipse || item.tool == .line || item.tool == .arrow || ((item.tool == .mosaic || item.tool == .blur) && item.isRectangularMask)) {
+                let snapped = AnnotationRenderer.constrainedEndPoint(from: item.startPoint, to: localPt, tool: item.tool)
+                localPt = CGPoint(
+                    x: min(max(0, snapped.x), selectionRect.width),
+                    y: min(max(0, snapped.y), selectionRect.height)
+                )
+            }
             item.endPoint = localPt
             if (item.tool == .freehand || item.tool == .highlighter || ((item.tool == .mosaic || item.tool == .blur) && !item.isRectangularMask)) {
                 if let last = item.points.last, hypot(last.x - localPt.x, last.y - localPt.y) >= 2.0 {
@@ -705,8 +736,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
             let dx = localPt.x - lastLocal.x
             let dy = localPt.y - lastLocal.y
-            if let idx = annotations.firstIndex(where: { $0.id == id }) {
-                annotations[idx].translate(dx: dx, dy: dy)
+            if abs(dx) > 0.1 || abs(dy) > 0.1 {
+                if !didRecordDragUndoSnapshot {
+                    history.recordSnapshot()
+                    didRecordDragUndoSnapshot = true
+                }
+                history.mutate(id: id, recordUndo: false) { $0.translate(dx: dx, dy: dy) }
                 state = .movingAnnotation(id: id, lastLocalPoint: localPt)
                 needsDisplay = true
             }
@@ -716,10 +751,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 x: min(max(0, pt.x - selectionRect.minX), selectionRect.width),
                 y: min(max(0, pt.y - selectionRect.minY), selectionRect.height)
             )
-            if let idx = annotations.firstIndex(where: { $0.id == id }) {
-                AnnotationRenderer.applyHandleDrag(item: &annotations[idx], handle: handle, to: localPt)
-                needsDisplay = true
+            if !didRecordDragUndoSnapshot {
+                history.recordSnapshot()
+                didRecordDragUndoSnapshot = true
             }
+            history.mutate(id: id, recordUndo: false) { item in
+                AnnotationRenderer.applyHandleDrag(item: &item, handle: handle, to: localPt)
+            }
+            needsDisplay = true
 
         default:
             break
@@ -747,6 +786,8 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             handleSelectionFinalizedIfDirectMode()
 
         case .movingSelection, .resizingSelection, .movingAnnotation, .resizingAnnotationHandle:
+            isActivelyAdjustingSelection = false
+            didRecordDragUndoSnapshot = false
             state = .selected
             positionAndShowToolbars()
             needsDisplay = true
@@ -761,8 +802,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                     valid = hypot(finished.endPoint.x - finished.startPoint.x, finished.endPoint.y - finished.startPoint.y) >= 4
                 }
                 if valid {
-                    annotations.append(finished)
-                    redoStack.removeAll()
+                    history.append(finished)
                 }
             }
             currentAnnotation = nil
@@ -839,9 +879,13 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Cmd+S -> Save
+        // Cmd+Shift+S -> Quick Save directly to default directory; Cmd+S -> Save dialog
         if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s", case .selected = state {
-            performSaveAction()
+            if flags.contains(.shift) {
+                performQuickSaveAction()
+            } else {
+                performSaveAction()
+            }
             return
         }
 
@@ -856,7 +900,29 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             if let info = colorAt(viewPoint: mouseLocation) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(info.hex, forType: .string)
-                showToast("已复制色值 \(info.hex)")
+                showToast(L10n.tr("已复制色值 \(info.hex)", "Copied color \(info.hex)"))
+                return
+            }
+        }
+
+        // Single-key tool shortcuts when selection is active in screenshot mode
+        if flags.isEmpty, case .selected = state, mode == .screenshot, activeTextField == nil,
+           let ch = event.charactersIgnoringModifiers?.lowercased() {
+            let toolShortcutMap: [String: AnnotationTool] = [
+                "v": .none,
+                "r": .rectangle,
+                "e": .ellipse,
+                "a": .arrow,
+                "l": .line,
+                "p": .freehand,
+                "h": .highlighter,
+                "m": .mosaic,
+                "b": .blur,
+                "n": .counter,
+                "t": .text
+            ]
+            if let mapped = toolShortcutMap[ch] {
+                selectTool(mapped == activeTool && mapped != .none ? .none : mapped)
                 return
             }
         }
@@ -870,12 +936,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Arrow keys -> 1px selection nudge (or nudge selected annotation) when selected and tool == .none
         if case .selected = state, activeTool == .none {
             let step: CGFloat = flags.contains(.shift) ? 10 : 1
-            if let selID = selectedAnnotationID, let idx = annotations.firstIndex(where: { $0.id == selID }) {
+            if let selID = selectedAnnotationID, annotations.contains(where: { $0.id == selID }) {
                 switch event.keyCode {
-                case 123: annotations[idx].translate(dx: -step, dy: 0); needsDisplay = true; return
-                case 124: annotations[idx].translate(dx: step, dy: 0); needsDisplay = true; return
-                case 125: annotations[idx].translate(dx: 0, dy: -step); needsDisplay = true; return
-                case 126: annotations[idx].translate(dx: 0, dy: step); needsDisplay = true; return
+                case 123: history.mutate(id: selID) { $0.translate(dx: -step, dy: 0) }; needsDisplay = true; return
+                case 124: history.mutate(id: selID) { $0.translate(dx: step, dy: 0) }; needsDisplay = true; return
+                case 125: history.mutate(id: selID) { $0.translate(dx: 0, dy: -step) }; needsDisplay = true; return
+                case 126: history.mutate(id: selID) { $0.translate(dx: 0, dy: step) }; needsDisplay = true; return
                 default: break
                 }
             } else {
@@ -895,22 +961,30 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func beginInlineTextInput(at viewPoint: CGPoint, localPoint: CGPoint, existingItem: AnnotationItem?) {
         commitActiveTextFieldIfNeeded()
 
-        let tf = NSTextField(frame: CGRect(x: viewPoint.x, y: viewPoint.y - 12, width: 240, height: 32))
+        let fieldW: CGFloat = 250
+        let fieldH: CGFloat = 54
+        let clampedX = min(max(8, viewPoint.x), max(8, bounds.width - fieldW - 8))
+        let clampedY = min(max(8, viewPoint.y - 24), max(8, bounds.height - fieldH - 8))
+
+        let tf = NSTextField(frame: CGRect(x: clampedX, y: clampedY, width: fieldW, height: fieldH))
         let fSize = existingItem?.fontSize ?? max(16, activeLineWidth * 5.5)
         let color = existingItem?.color ?? activeColor
+        let useBg = existingItem?.hasTextBackground ?? activeTextHasBackground
         tf.font = NSFont.systemFont(ofSize: fSize, weight: .semibold)
-        tf.textColor = (activeTextHasBackground && (color == .white || color == .yellow)) ? .black : (activeTextHasBackground ? .white : color.nsColor)
-        tf.backgroundColor = activeTextHasBackground ? color.nsColor : NSColor.black.withAlphaComponent(0.35)
+        tf.usesSingleLineMode = false
+        tf.cell?.wraps = true
+        tf.cell?.isScrollable = false
         tf.isBezeled = false
         tf.drawsBackground = true
         tf.focusRingType = .none
-        tf.placeholderString = "输入文字，回车确认"
+        tf.placeholderString = L10n.tr("输入文字，回车确认（Shift+回车换行）", "Type text, Enter to confirm (Shift+Enter newline)")
         tf.stringValue = existingItem?.text ?? ""
         tf.delegate = self
         tf.wantsLayer = true
         tf.layer?.cornerRadius = 5
         tf.layer?.borderColor = NSColor.white.withAlphaComponent(0.6).cgColor
         tf.layer?.borderWidth = 1
+        applyStyle(to: tf, color: color, hasBackground: useBg, fontSize: fSize)
 
         editingExistingTextID = existingItem?.id
         addSubview(tf)
@@ -919,16 +993,27 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         activeTextPointLocal = localPoint
     }
 
+    private func applyStyle(to tf: NSTextField, color: RGBAColor, hasBackground: Bool, fontSize: CGFloat) {
+        tf.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        tf.textColor = (hasBackground && (color == .white || color == .yellow)) ? .black : (hasBackground ? .white : color.nsColor)
+        tf.backgroundColor = hasBackground ? color.nsColor : NSColor.black.withAlphaComponent(0.38)
+    }
+
     private func commitActiveTextFieldIfNeeded() {
         guard let tf = activeTextField else { return }
         let trimmed = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let editID = editingExistingTextID, let idx = annotations.firstIndex(where: { $0.id == editID }) {
+        if let editID = editingExistingTextID, annotations.contains(where: { $0.id == editID }) {
             if trimmed.isEmpty {
-                annotations.remove(at: idx)
+                history.remove(id: editID)
                 selectedAnnotationID = nil
             } else {
-                annotations[idx].text = trimmed
-                annotations[idx].hasTextBackground = activeTextHasBackground
+                history.mutate(id: editID) { item in
+                    item.text = trimmed
+                    item.color = activeColor
+                    item.lineWidth = activeLineWidth
+                    item.fontSize = max(16, activeLineWidth * 5.5)
+                    item.hasTextBackground = activeTextHasBackground
+                }
             }
         } else if !trimmed.isEmpty {
             let item = AnnotationItem(
@@ -940,8 +1025,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 color: activeColor,
                 hasTextBackground: activeTextHasBackground
             )
-            annotations.append(item)
-            redoStack.removeAll()
+            history.append(item)
         }
         tf.removeFromSuperview()
         activeTextField = nil
@@ -959,6 +1043,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
             commitActiveTextFieldIfNeeded()
             return true
         }
@@ -1010,42 +1098,46 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         stack.addArrangedSubview(makeSeparator())
 
         // Undo
-        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)", tint: nil) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.uturn.backward", tooltip: L10n.tr("撤销 (⌘Z)", "Undo (⌘Z)"), tint: nil) { [weak self] in
             self?.performUndo()
         })
 
         stack.addArrangedSubview(makeSeparator())
 
         // Advanced Actions: Beautify, OCR, QR, Scrolling, Record, Pin
-        stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: "一键截图美化", tint: NSColor.systemYellow) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: L10n.tr("一键截图美化", "Beautify"), tint: NSColor.systemYellow) { [weak self] in
             self?.performBeautifyAction()
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: "OCR 文字识别", tint: nil) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: L10n.tr("OCR 文字识别", "OCR Text"), tint: nil) { [weak self] in
             self?.performOCRAction()
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: "识别二维码", tint: nil) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: L10n.tr("识别二维码", "Scan QR Code"), tint: nil) { [weak self] in
             self?.performQRAction()
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: "以此选区滚动长截图", tint: NSColor.systemGreen) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: L10n.tr("以此选区滚动长截图", "Scrolling Capture"), tint: NSColor.systemGreen) { [weak self] in
             self?.performScrollingAction()
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: "以此选区录屏", tint: NSColor.systemRed) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: L10n.tr("以此选区录屏", "Record Region"), tint: NSColor.systemRed) { [weak self] in
             self?.performRecordAction()
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: "桌面置顶贴图", tint: NSColor.systemOrange) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: L10n.tr("桌面置顶贴图", "Pin to Screen"), tint: NSColor.systemOrange) { [weak self] in
             self?.performPinAction()
         })
 
         stack.addArrangedSubview(makeSeparator())
 
-        // Save, Cancel, Done/Copy
-        stack.addArrangedSubview(makeToolbarButton(symbol: "square.and.arrow.down", tooltip: "保存图片 (⌘S)", tint: nil) { [weak self] in
-            self?.performSaveAction()
+        // Save, Quick Save, Cancel, Done/Copy
+        stack.addArrangedSubview(makeToolbarButton(symbol: "square.and.arrow.down", tooltip: L10n.tr("另存为 (⌘S) · ⇧⌘S 快速保存", "Save As (⌘S) · ⇧⌘S Quick Save"), tint: nil) { [weak self] in
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                self?.performQuickSaveAction()
+            } else {
+                self?.performSaveAction()
+            }
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "xmark", tooltip: "取消 (ESC)", tint: NSColor.systemRed) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "xmark", tooltip: L10n.tr("取消 (ESC)", "Cancel (ESC)"), tint: NSColor.systemRed) { [weak self] in
             self?.onComplete(.cancelled)
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "checkmark.circle.fill", tooltip: "复制到剪贴板 (Enter)", tint: NSColor.systemGreen) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "checkmark.circle.fill", tooltip: L10n.tr("复制到剪贴板 (Enter)", "Copy to Clipboard (Enter)"), tint: NSColor.systemGreen) { [weak self] in
             self?.performCopyAction()
         })
 
@@ -1106,10 +1198,16 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             btn.onClick = { [weak self] in
                 guard let self else { return }
                 self.activeLineWidth = lw
-                if let selID = self.selectedAnnotationID, let idx = self.annotations.firstIndex(where: { $0.id == selID }) {
-                    self.annotations[idx].lineWidth = lw
-                    if self.annotations[idx].tool == .text {
-                        self.annotations[idx].fontSize = max(16, lw * 5.5)
+                AppSettingsStore.shared.lastAnnotationLineWidth = lw
+                if let tf = self.activeTextField {
+                    self.applyStyle(to: tf, color: self.activeColor, hasBackground: self.activeTextHasBackground, fontSize: max(16, lw * 5.5))
+                }
+                if let selID = self.selectedAnnotationID {
+                    self.history.mutate(id: selID) { item in
+                        item.lineWidth = lw
+                        if item.tool == .text {
+                            item.fontSize = max(16, lw * 5.5)
+                        }
                     }
                     self.needsDisplay = true
                 }
@@ -1140,8 +1238,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             btn.onClick = { [weak self] in
                 guard let self else { return }
                 self.activeColor = color
-                if let selID = self.selectedAnnotationID, let idx = self.annotations.firstIndex(where: { $0.id == selID }) {
-                    self.annotations[idx].color = color
+                AppSettingsStore.shared.lastAnnotationColorIndex = idx
+                if let tf = self.activeTextField {
+                    self.applyStyle(to: tf, color: color, hasBackground: self.activeTextHasBackground, fontSize: max(16, self.activeLineWidth * 5.5))
+                }
+                if let selID = self.selectedAnnotationID {
+                    self.history.mutate(id: selID) { $0.color = color }
                     self.needsDisplay = true
                 }
                 self.refreshSubToolbarHighlights()
@@ -1153,7 +1255,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Text badge background toggle (visible for text tool / selected text)
         let bgToggle = ActionButton()
         bgToggle.isBordered = false
-        bgToggle.title = "底色标签"
+        bgToggle.title = L10n.tr("底色标签", "Badge BG")
         bgToggle.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         bgToggle.contentTintColor = .white
         bgToggle.wantsLayer = true
@@ -1166,8 +1268,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         bgToggle.onClick = { [weak self] in
             guard let self else { return }
             self.activeTextHasBackground.toggle()
-            if let selID = self.selectedAnnotationID, let idx = self.annotations.firstIndex(where: { $0.id == selID }), self.annotations[idx].tool == .text {
-                self.annotations[idx].hasTextBackground = self.activeTextHasBackground
+            AppSettingsStore.shared.lastTextHasBackground = self.activeTextHasBackground
+            if let tf = self.activeTextField {
+                self.applyStyle(to: tf, color: self.activeColor, hasBackground: self.activeTextHasBackground, fontSize: max(16, self.activeLineWidth * 5.5))
+            }
+            if let selID = self.selectedAnnotationID, self.annotations.first(where: { $0.id == selID })?.tool == .text {
+                self.history.mutate(id: selID) { $0.hasTextBackground = self.activeTextHasBackground }
                 self.needsDisplay = true
             }
             self.refreshSubToolbarHighlights()
@@ -1178,8 +1284,8 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Rectangular mask toggle for mosaic / blur (or hold Shift while dragging)
         let rectMaskBtn = ActionButton()
         rectMaskBtn.isBordered = false
-        rectMaskBtn.title = "矩形打码"
-        rectMaskBtn.toolTip = "开启后拖拉规整矩形隐私框（也可按住 Shift 拖拽）"
+        rectMaskBtn.title = L10n.tr("矩形打码", "Rect Mask")
+        rectMaskBtn.toolTip = L10n.tr("开启后拖拉规整矩形隐私框（也可按住 Shift 拖拽）", "Drag a rectangular privacy mask (or hold Shift)")
         rectMaskBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         rectMaskBtn.contentTintColor = .white
         rectMaskBtn.wantsLayer = true
@@ -1190,8 +1296,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             rectMaskBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56)
         ])
         rectMaskBtn.onClick = { [weak self] in
-            self?.activeRectMaskMode.toggle()
-            self?.refreshSubToolbarHighlights()
+            guard let self else { return }
+            self.activeRectMaskMode.toggle()
+            AppSettingsStore.shared.lastRectMaskMode = self.activeRectMaskMode
+            self.refreshSubToolbarHighlights()
         }
         rectMaskToggleButton = rectMaskBtn
         subStack.addArrangedSubview(rectMaskBtn)
@@ -1199,7 +1307,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Delete selected annotation button
         let delBtn = ActionButton()
         delBtn.isBordered = false
-        delBtn.title = "删除"
+        delBtn.title = L10n.tr("删除", "Delete")
         delBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         delBtn.contentTintColor = .white
         delBtn.wantsLayer = true
@@ -1349,19 +1457,21 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     // MARK: - Actions
 
     private func performUndo() {
-        guard let last = annotations.popLast() else { return }
-        redoStack.append(last)
-        if last.tool == .counter {
-            nextCounterNumber = max(1, nextCounterNumber - 1)
+        guard history.undo() else { return }
+        if let selID = selectedAnnotationID, !annotations.contains(where: { $0.id == selID }) {
+            selectedAnnotationID = nil
+            refreshSubToolbarHighlights()
+            positionAndShowToolbars()
         }
         needsDisplay = true
     }
 
     private func performRedo() {
-        guard let item = redoStack.popLast() else { return }
-        annotations.append(item)
-        if item.tool == .counter {
-            nextCounterNumber = max(nextCounterNumber, item.counterNumber + 1)
+        guard history.redo() else { return }
+        if let selID = selectedAnnotationID, !annotations.contains(where: { $0.id == selID }) {
+            selectedAnnotationID = nil
+            refreshSubToolbarHighlights()
+            positionAndShowToolbars()
         }
         needsDisplay = true
     }
@@ -1384,6 +1494,15 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         onComplete(.saved(finalImg, selectionRect.size))
     }
 
+    private func performQuickSaveAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.quickSaved(finalImg, selectionRect.size))
+    }
+
     private func performPinAction() {
         commitActiveTextFieldIfNeeded()
         guard let finalImg = renderFinalCroppedImage() else {
@@ -1403,9 +1522,8 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func deleteSelectedAnnotation() {
-        guard let id = selectedAnnotationID, let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
-        let removed = annotations.remove(at: idx)
-        redoStack.append(removed)
+        guard let id = selectedAnnotationID else { return }
+        history.remove(id: id)
         selectedAnnotationID = nil
         refreshSubToolbarHighlights()
         positionAndShowToolbars()
@@ -1448,11 +1566,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func resetToIdle() {
         commitActiveTextFieldIfNeeded()
         selectionRect = .zero
-        annotations.removeAll()
-        redoStack.removeAll()
+        history.reset()
         selectedAnnotationID = nil
-        nextCounterNumber = 1
         activeTool = .none
+        isActivelyAdjustingSelection = false
         state = .idle
         hideToolbars()
         needsDisplay = true
@@ -1475,6 +1592,11 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let needsMosaic = (activeTool == .mosaic) || annotations.contains(where: { $0.tool == .mosaic })
         let needsBlur = (activeTool == .blur) || annotations.contains(where: { $0.tool == .blur })
         guard needsMosaic || needsBlur else { return }
+
+        // Defer expensive CoreImage Gaussian blur recomputation while user is actively dragging/resizing selection
+        if isActivelyAdjustingSelection && cachedSelectionBaseImage != nil {
+            return
+        }
 
         if cachedSelectionRectForEffects != selectionRect {
             cachedSelectionRectForEffects = selectionRect
@@ -1539,6 +1661,17 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             }
             return
         }
+        if let selID = selectedAnnotationID, let selItem = annotations.first(where: { $0.id == selID }), selectionRect.contains(pt) {
+            let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
+            if AnnotationRenderer.hitTestHandle(point: localPt, item: selItem) != nil {
+                NSCursor.crosshair.set()
+                return
+            }
+            if AnnotationRenderer.hitTest(point: localPt, item: selItem) {
+                NSCursor.openHand.set()
+                return
+            }
+        }
         if let handle = hitTestResizeHandle(at: pt) {
             switch handle {
             case .left, .right: NSCursor.resizeLeftRight.set()
@@ -1546,7 +1679,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             default: NSCursor.crosshair.set()
             }
         } else if selectionRect.contains(pt) {
-            NSCursor.openHand.set()
+            let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
+            if annotations.contains(where: { AnnotationRenderer.hitTest(point: localPt, item: $0) }) {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.openHand.set()
+            }
         } else {
             NSCursor.crosshair.set()
         }

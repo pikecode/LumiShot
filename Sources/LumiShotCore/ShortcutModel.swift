@@ -20,11 +20,11 @@ public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
 
     public var title: String {
         switch self {
-        case .capture: return "区域 / 窗口截图"
-        case .scrollingCapture: return "滚动长截图"
-        case .recordScreen: return "区域录屏"
-        case .quickOCR: return "截图 OCR 文字识别"
-        case .pinClipboard: return "剪贴板贴图"
+        case .capture: return L10n.tr("区域 / 窗口截图", "Region / Window Capture")
+        case .scrollingCapture: return L10n.tr("滚动长截图", "Scrolling Capture")
+        case .recordScreen: return L10n.tr("区域录屏", "Region Screen Recording")
+        case .quickOCR: return L10n.tr("截图 OCR 文字识别", "Quick OCR")
+        case .pinClipboard: return L10n.tr("剪贴板贴图", "Pin from Clipboard")
         }
     }
 
@@ -126,8 +126,8 @@ public enum ImageSaveFormat: String, CaseIterable, Codable, Identifiable {
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
-        case .png: return "PNG (无损)"
-        case .jpeg: return "JPEG (更小体积)"
+        case .png: return L10n.tr("PNG (无损)", "PNG (Lossless)")
+        case .jpeg: return L10n.tr("JPEG (更小体积)", "JPEG (Smaller)")
         }
     }
 }
@@ -139,8 +139,8 @@ public enum VideoSaveFormat: String, CaseIterable, Codable, Identifiable {
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
-        case .mp4: return "MP4 视频 (H.264)"
-        case .gif: return "GIF 动图"
+        case .mp4: return L10n.tr("MP4 视频 (H.264)", "MP4 Video (H.264)")
+        case .gif: return L10n.tr("GIF 动图", "Animated GIF")
         }
     }
 }
@@ -204,6 +204,47 @@ public final class AppSettingsStore: ObservableObject {
         didSet { defaults.set(showKeystrokesInRecording, forKey: "lumishot.showKeystrokesInRecording") }
     }
 
+    @Published public var autoSaveOnCopy: Bool {
+        didSet { defaults.set(autoSaveOnCopy, forKey: "lumishot.autoSaveOnCopy") }
+    }
+
+    @Published public var appLanguage: AppLanguage {
+        didSet {
+            defaults.set(appLanguage.rawValue, forKey: "lumishot.appLanguage")
+            L10n.currentLanguage = appLanguage
+        }
+    }
+
+    // Persisted annotation style defaults
+    public var lastAnnotationColorIndex: Int {
+        get {
+            let v = defaults.integer(forKey: "lumishot.lastAnnotationColorIndex")
+            return (v >= 0 && v < RGBAColor.palette.count) ? v : 0
+        }
+        set { defaults.set(newValue, forKey: "lumishot.lastAnnotationColorIndex") }
+    }
+
+    public var lastAnnotationLineWidth: CGFloat {
+        get {
+            let v = defaults.double(forKey: "lumishot.lastAnnotationLineWidth")
+            return v > 0 ? CGFloat(v) : 3.5
+        }
+        set { defaults.set(Double(newValue), forKey: "lumishot.lastAnnotationLineWidth") }
+    }
+
+    public var lastTextHasBackground: Bool {
+        get {
+            if defaults.object(forKey: "lumishot.lastTextHasBackground") == nil { return true }
+            return defaults.bool(forKey: "lumishot.lastTextHasBackground")
+        }
+        set { defaults.set(newValue, forKey: "lumishot.lastTextHasBackground") }
+    }
+
+    public var lastRectMaskMode: Bool {
+        get { defaults.bool(forKey: "lumishot.lastRectMaskMode") }
+        set { defaults.set(newValue, forKey: "lumishot.lastRectMaskMode") }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -256,6 +297,13 @@ public final class AppSettingsStore: ObservableObject {
 
         self.showClicksInRecording = defaults.bool(forKey: "lumishot.showClicksInRecording")
         self.showKeystrokesInRecording = defaults.bool(forKey: "lumishot.showKeystrokesInRecording")
+        self.autoSaveOnCopy = defaults.bool(forKey: "lumishot.autoSaveOnCopy")
+        if let langRaw = defaults.string(forKey: "lumishot.appLanguage"),
+           let lang = AppLanguage(rawValue: langRaw) {
+            self.appLanguage = lang
+        } else {
+            self.appLanguage = .system
+        }
 
         // Load shortcuts
         var loaded: [ShortcutAction: KeyCombo] = [:]

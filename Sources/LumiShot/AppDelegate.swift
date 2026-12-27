@@ -8,8 +8,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let statusMenu = NSMenu()
     private let captureCoordinator = CaptureSessionCoordinator()
     private var isRecording = false
+    private var recordingTimeText = "00:00"
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Single-instance guard: prevent duplicate menu bar icons and hotkey conflicts
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if !others.isEmpty {
+                FloatingHUDToast.show(
+                    L10n.tr("LumiShot 已在后台运行，请查看顶部菜单栏图标", "LumiShot is already running in the menu bar"),
+                    icon: "info.circle.fill",
+                    duration: 2.2
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                    NSApp.terminate(nil)
+                }
+                return
+            }
+        }
+
+        // Sync language preference on launch
+        L10n.currentLanguage = AppSettingsStore.shared.appLanguage
+
         // Keep LumiShot as a clean menu-bar accessory app
         NSApp.setActivationPolicy(.accessory)
 
@@ -18,17 +39,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         ScreenRecorderController.shared.onRecordingStateChanged = { [weak self] recording in
             self?.isRecording = recording
+            if !recording { self?.recordingTimeText = "00:00" }
+            self?.updateStatusBarIcon()
+        }
+        ScreenRecorderController.shared.onRecordingTimeUpdated = { [weak self] formatted in
+            self?.recordingTimeText = formatted
             self?.updateStatusBarIcon()
         }
 
         let failed = GlobalHotkeyManager.shared.failedActions
         if !failed.isEmpty {
             let names = failed.compactMap { AppSettingsStore.shared.combo(for: $0)?.displayString }.sorted().joined(separator: "、")
-            FloatingHUDToast.show("快捷键 \(names) 已被其他应用占用，请在设置中修改", icon: "exclamationmark.triangle.fill", duration: 4.0)
+            FloatingHUDToast.show(
+                L10n.tr("快捷键 \(names) 已被其他应用占用，请在设置中修改", "Shortcut \(names) is in use by another app—change it in Settings"),
+                icon: "exclamationmark.triangle.fill",
+                duration: 4.0
+            )
         } else {
             let shortcutStr = AppSettingsStore.shared.combo(for: .capture)?.displayString ?? "⌥A"
-            FloatingHUDToast.show("LumiShot v\(UpdateChecker.currentVersion) 已就绪（快捷键 \(shortcutStr)）", icon: "camera.viewfinder", duration: 2.2)
+            FloatingHUDToast.show(
+                L10n.tr("LumiShot v\(UpdateChecker.currentVersion) 已就绪（快捷键 \(shortcutStr)）", "LumiShot v\(UpdateChecker.currentVersion) Ready (Shortcut \(shortcutStr))"),
+                icon: "camera.viewfinder",
+                duration: 2.2
+            )
         }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ScreenRecorderController.shared.isRecording else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await ScreenRecorderController.shared.stopRecordingAndWait(discard: false)
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private func setupStatusBar() {
@@ -46,10 +91,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func updateStatusBarIcon() {
         guard let button = statusItem.button else { return }
         if isRecording {
-            let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "录屏中")
+            let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: L10n.tr("录屏中", "Recording"))
             img?.isTemplate = false
             button.image = img?.withSymbolConfiguration(.init(paletteColors: [.systemRed])) ?? img
-            button.title = " REC"
+            button.title = " \(recordingTimeText)"
         } else {
             let img = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "LumiShot")
             img?.isTemplate = true
@@ -64,12 +109,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let store = AppSettingsStore.shared
 
         if isRecording {
-            let stopItem = NSMenuItem(title: "停止录屏并保存", action: #selector(stopRecordingAction), keyEquivalent: "")
+            let stopItem = NSMenuItem(title: L10n.tr("停止录屏并保存", "Stop Recording & Save"), action: #selector(stopRecordingAction), keyEquivalent: "")
             stopItem.target = self
             stopItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
             menu.addItem(stopItem)
 
-            let pauseItem = NSMenuItem(title: "暂停 / 继续录屏", action: #selector(togglePauseRecordingAction), keyEquivalent: "")
+            let pauseItem = NSMenuItem(title: L10n.tr("暂停 / 继续录屏", "Pause / Resume Recording"), action: #selector(togglePauseRecordingAction), keyEquivalent: "")
             pauseItem.target = self
             menu.addItem(pauseItem)
 
@@ -84,35 +129,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         // Core Capture Actions
-        let capItem = NSMenuItem(title: label("区域 / 窗口截图", for: .capture), action: #selector(startScreenshot), keyEquivalent: "")
+        let capItem = NSMenuItem(title: label(L10n.tr("区域 / 窗口截图", "Region / Window Capture"), for: .capture), action: #selector(startScreenshot), keyEquivalent: "")
         capItem.target = self
         capItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
         menu.addItem(capItem)
 
-        let delayMenuItem = NSMenuItem(title: "延时截图", action: nil, keyEquivalent: "")
+        let delayMenuItem = NSMenuItem(title: L10n.tr("延时截图", "Delayed Capture"), action: nil, keyEquivalent: "")
         delayMenuItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
         let delaySub = NSMenu()
-        let delay3 = NSMenuItem(title: "3 秒后截图", action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
+        let delay3 = NSMenuItem(title: L10n.tr("3 秒后截图", "Capture in 3 Seconds"), action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
         delay3.target = self
         delaySub.addItem(delay3)
-        let delay5 = NSMenuItem(title: "5 秒后截图", action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
+        let delay5 = NSMenuItem(title: L10n.tr("5 秒后截图", "Capture in 5 Seconds"), action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
         delay5.target = self
         delaySub.addItem(delay5)
         delayMenuItem.submenu = delaySub
         menu.addItem(delayMenuItem)
 
-        let scrollItem = NSMenuItem(title: label("滚动长截图", for: .scrollingCapture), action: #selector(startScrollingCapture), keyEquivalent: "")
+        let scrollItem = NSMenuItem(title: label(L10n.tr("滚动长截图", "Scrolling Capture"), for: .scrollingCapture), action: #selector(startScrollingCapture), keyEquivalent: "")
         scrollItem.target = self
         scrollItem.image = NSImage(systemSymbolName: "arrow.up.and.down.text.horizontal", accessibilityDescription: nil)
         menu.addItem(scrollItem)
 
-        let recMenuItem = NSMenuItem(title: "屏幕录制", action: nil, keyEquivalent: "")
+        let recMenuItem = NSMenuItem(title: L10n.tr("屏幕录制", "Screen Recording"), action: nil, keyEquivalent: "")
         recMenuItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
         let recSub = NSMenu()
-        let recRegion = NSMenuItem(title: label("区域录屏", for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
+        let recRegion = NSMenuItem(title: label(L10n.tr("区域录屏", "Record Region"), for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
         recRegion.target = self
         recSub.addItem(recRegion)
-        let recFull = NSMenuItem(title: "全屏录屏", action: #selector(startFullscreenRecording), keyEquivalent: "")
+        let recFull = NSMenuItem(title: L10n.tr("全屏录屏", "Record Fullscreen"), action: #selector(startFullscreenRecording), keyEquivalent: "")
         recFull.target = self
         recSub.addItem(recFull)
         recMenuItem.submenu = recSub
@@ -121,34 +166,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(.separator())
 
         // Quick Tools
-        let ocrItem = NSMenuItem(title: label("OCR 文字识别", for: .quickOCR), action: #selector(startQuickOCR), keyEquivalent: "")
+        let ocrItem = NSMenuItem(title: label(L10n.tr("OCR 文字识别", "Quick OCR"), for: .quickOCR), action: #selector(startQuickOCR), keyEquivalent: "")
         ocrItem.target = self
         ocrItem.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
         menu.addItem(ocrItem)
 
-        let pinClipItem = NSMenuItem(title: label("剪贴板贴图", for: .pinClipboard), action: #selector(pinFromClipboard), keyEquivalent: "")
+        let pinClipItem = NSMenuItem(title: label(L10n.tr("剪贴板贴图", "Pin from Clipboard"), for: .pinClipboard), action: #selector(pinFromClipboard), keyEquivalent: "")
         pinClipItem.target = self
         pinClipItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
         menu.addItem(pinClipItem)
 
-        let beautifyClipItem = NSMenuItem(title: "剪贴板美化...", action: #selector(beautifyFromClipboard), keyEquivalent: "")
+        let beautifyClipItem = NSMenuItem(title: L10n.tr("剪贴板美化...", "Beautify Clipboard..."), action: #selector(beautifyFromClipboard), keyEquivalent: "")
         beautifyClipItem.target = self
         beautifyClipItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         menu.addItem(beautifyClipItem)
 
         let activePins = PinWindowManager.shared.activeCount
         if activePins > 0 {
-            let closePinsItem = NSMenuItem(title: "关闭所有贴图 (\(activePins))", action: #selector(closeAllPins), keyEquivalent: "")
+            let closePinsItem = NSMenuItem(title: L10n.tr("关闭所有贴图 (\(activePins))", "Close All Pins (\(activePins))"), action: #selector(closeAllPins), keyEquivalent: "")
             closePinsItem.target = self
             menu.addItem(closePinsItem)
         }
 
         // Recent Captures History Submenu
         let historyEntries = CaptureHistoryManager.shared.entries
-        let historyMenuItem = NSMenuItem(title: "最近截图 (\(historyEntries.count))", action: nil, keyEquivalent: "")
+        let historyMenuItem = NSMenuItem(title: L10n.tr("最近截图 (\(historyEntries.count))", "Recent Captures (\(historyEntries.count))"), action: nil, keyEquivalent: "")
         historyMenuItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
         let historySubmenu = NSMenu()
-        let openHistWindow = NSMenuItem(title: "打开截图历史管理...", action: #selector(openHistoryWindow), keyEquivalent: "h")
+        let openHistWindow = NSMenuItem(title: L10n.tr("打开截图历史管理...", "Open Capture History..."), action: #selector(openHistoryWindow), keyEquivalent: "h")
         openHistWindow.target = self
         historySubmenu.addItem(openHistWindow)
         if !historyEntries.isEmpty {
@@ -173,12 +218,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(.separator())
 
         // Unified Settings (Launch at Login, Save Dir, Shortcuts, Recording, Permissions, Updates)
-        let settingsItem = NSMenuItem(title: "偏好设置...", action: #selector(openSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: L10n.tr("偏好设置...", "Preferences..."), action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(settingsItem)
 
-        let quitItem = NSMenuItem(title: "退出 LumiShot", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: L10n.tr("退出 LumiShot", "Quit LumiShot"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -284,50 +329,62 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc public func quitApp() {
-        if ScreenRecorderController.shared.isRecording {
-            ScreenRecorderController.shared.stopRecording(discard: false)
-        }
+        // applicationShouldTerminate safely finalizes active recordings before exiting
         NSApp.terminate(nil)
     }
 
     private func beginOverlay(mode: CaptureOverlayMode) {
+        DelayedCaptureController.shared.cancel()
         captureCoordinator.begin(mode: mode) { result in
             Task { @MainActor in
                 switch result {
                 case .copied(let img, let logicalSize):
-                    ImageIOHelper.copyToPasteboard(cgImage: img, logicalSize: logicalSize)
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "区域截图")
-                    FloatingHUDToast.show("已复制到剪贴板")
+                    let pngData = ImageIOHelper.copyToPasteboard(cgImage: img, logicalSize: logicalSize)
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("区域截图", "Screenshot"), pngData: pngData)
+                    if AppSettingsStore.shared.autoSaveOnCopy {
+                        ImageIOHelper.saveDirectlyInBackground(cgImage: img, pngData: pngData)
+                        FloatingHUDToast.show(L10n.tr("已复制到剪贴板并自动保存", "Copied & auto-saved"))
+                    } else {
+                        FloatingHUDToast.show(L10n.tr("已复制到剪贴板", "Copied to clipboard"))
+                    }
 
                 case .saved(let img, _):
                     if let url = ImageIOHelper.saveWithDialog(cgImage: img) {
-                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "已保存截图")
-                        FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("已保存截图", "Saved Capture"))
+                        FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
+                    }
+
+                case .quickSaved(let img, _):
+                    if let url = ImageIOHelper.saveDirectly(cgImage: img) {
+                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("快速保存", "Quick Save"))
+                        FloatingHUDToast.show(L10n.tr("已快速保存：\(url.lastPathComponent)", "Quick saved: \(url.lastPathComponent)"))
+                    } else {
+                        FloatingHUDToast.show(L10n.tr("快速保存失败", "Quick save failed"), icon: "xmark.circle")
                     }
 
                 case .pinned(let img, let globalFrame):
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "桌面贴图")
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("桌面贴图", "Pin"))
                     PinWindowManager.shared.pin(cgImage: img, at: globalFrame)
 
                 case .beautify(let img):
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "原图")
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("原图", "Original"))
                     BeautifyWindowController.present(cgImage: img)
 
                 case .ocr(let img):
-                    FloatingHUDToast.show("正在识别文字...", icon: "text.viewfinder", duration: 1.5)
+                    FloatingHUDToast.show(L10n.tr("正在识别文字...", "Recognizing text..."), icon: "text.viewfinder", duration: 1.5)
                     Task {
                         do {
                             let text = try await OCRService.recognizeText(in: img)
                             await MainActor.run {
                                 if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    FloatingHUDToast.show("未识别到文字", icon: "exclamationmark.circle")
+                                    FloatingHUDToast.show(L10n.tr("未识别到文字", "No text detected"), icon: "exclamationmark.circle")
                                 } else {
-                                    TextResultWindowController.present(title: "OCR 文字识别结果", text: text, previewImage: img)
+                                    TextResultWindowController.present(title: L10n.tr("OCR 文字识别结果", "OCR Result"), text: text, previewImage: img)
                                 }
                             }
                         } catch {
                             await MainActor.run {
-                                FloatingHUDToast.show("OCR 识别失败", icon: "xmark.circle")
+                                FloatingHUDToast.show(L10n.tr("OCR 识别失败", "OCR failed"), icon: "xmark.circle")
                             }
                         }
                     }
@@ -338,14 +395,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                             let codes = try await OCRService.detectBarcodes(in: img)
                             await MainActor.run {
                                 if codes.isEmpty {
-                                    FloatingHUDToast.show("未检测到二维码或条形码", icon: "exclamationmark.circle")
+                                    FloatingHUDToast.show(L10n.tr("未检测到二维码或条形码", "No QR code or barcode detected"), icon: "exclamationmark.circle")
                                 } else {
-                                    TextResultWindowController.present(title: "二维码识别结果", text: codes.joined(separator: "\n"), previewImage: img)
+                                    TextResultWindowController.present(title: L10n.tr("二维码识别结果", "QR Code Result"), text: codes.joined(separator: "\n"), previewImage: img)
                                 }
                             }
                         } catch {
                             await MainActor.run {
-                                FloatingHUDToast.show("二维码识别失败", icon: "xmark.circle")
+                                FloatingHUDToast.show(L10n.tr("二维码识别失败", "QR code scan failed"), icon: "xmark.circle")
                             }
                         }
                     }

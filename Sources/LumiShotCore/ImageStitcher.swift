@@ -1,11 +1,11 @@
 import Foundation
 import CoreGraphics
 
-/// High-precision vertical scrolling screenshot stitcher.
+/// Thread-safe, high-precision vertical scrolling screenshot stitcher.
 /// Handles fixed headers/footers (e.g. sticky navbars or status bars), skips duplicate frames,
 /// ignores scrollbar margins, and stitches newly revealed bottom content smoothly.
-public final class ImageStitcher {
-    public struct StitchUpdate {
+public final class ImageStitcher: @unchecked Sendable {
+    public struct StitchUpdate: Sendable {
         public let appendedPixels: Int
         public let totalHeight: Int
         public let frameCount: Int
@@ -20,19 +20,19 @@ public final class ImageStitcher {
         let pixels: [UInt8]
     }
 
+    private let lock = NSLock()
+
     /// Accumulated stitched strips (top-to-bottom in CGImage coordinates: row 0 is top).
     private var stitchedRGBA: [UInt8] = []
     private var canvasWidth: Int = 0
     private var canvasHeight: Int = 0
 
-    /// Previous raw frame for overlap detection & sticky header/footer estimation.
+    /// Previous raw grayscale frame for overlap detection & sticky header/footer estimation.
     private var lastFrameGray: GrayFrame?
-    private var lastFrameRGBA: [UInt8]?
     private var lastFrameHeight: Int = 0
 
     /// Detected sticky footer height in pixels (kept at the very bottom when exporting).
     private var detectedFooterHeight: Int = 0
-    private var stickyFooterRGBA: [UInt8]?
 
     /// Incremental lightweight thumbnail buffer so live sidebar previews never copy the full-resolution stitchedRGBA.
     private var thumbRGBA: [UInt8] = []
@@ -41,7 +41,10 @@ public final class ImageStitcher {
     private var thumbFooterRows: Int = 0
     private let previewMaxWidth: Int = 240
 
-    public private(set) var acceptedFrameCount: Int = 0
+    private var _acceptedFrameCount: Int = 0
+    public var acceptedFrameCount: Int {
+        lock.withLock { _acceptedFrameCount }
+    }
     public let maxTotalHeight: Int
 
     public init(maxTotalHeight: Int = 32_000) {
@@ -49,32 +52,38 @@ public final class ImageStitcher {
     }
 
     public func reset() {
-        stitchedRGBA.removeAll(keepingCapacity: false)
-        canvasWidth = 0
-        canvasHeight = 0
-        lastFrameGray = nil
-        lastFrameRGBA = nil
-        lastFrameHeight = 0
-        detectedFooterHeight = 0
-        stickyFooterRGBA = nil
-        thumbRGBA.removeAll(keepingCapacity: false)
-        thumbWidth = 0
-        thumbHeight = 0
-        thumbFooterRows = 0
-        acceptedFrameCount = 0
+        lock.withLock {
+            stitchedRGBA.removeAll(keepingCapacity: false)
+            canvasWidth = 0
+            canvasHeight = 0
+            lastFrameGray = nil
+            lastFrameHeight = 0
+            detectedFooterHeight = 0
+            thumbRGBA.removeAll(keepingCapacity: false)
+            thumbWidth = 0
+            thumbHeight = 0
+            thumbFooterRows = 0
+            _acceptedFrameCount = 0
+        }
     }
 
     /// Appends a new vertically scrolled frame. Returns update metadata.
     @discardableResult
     public func appendFrame(_ image: CGImage) -> StitchUpdate {
+        lock.withLock {
+            appendFrameLocked(image)
+        }
+    }
+
+    private func appendFrameLocked(_ image: CGImage) -> StitchUpdate {
         let width = image.width
         let height = image.height
         guard width >= 16, height >= 24 else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
 
         guard let rgba = extractRGBA(from: image) else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
         let gray = makeGrayscale(fromRGBA: rgba, width: width, height: height)
 
@@ -84,11 +93,9 @@ public final class ImageStitcher {
             canvasHeight = height
             stitchedRGBA = rgba
             lastFrameGray = gray
-            lastFrameRGBA = rgba
             lastFrameHeight = height
             detectedFooterHeight = 0
-            stickyFooterRGBA = nil
-            acceptedFrameCount = 1
+            _acceptedFrameCount = 1
 
             // Initialize incremental thumbnail buffer
             thumbWidth = min(width, previewMaxWidth)
@@ -97,11 +104,11 @@ public final class ImageStitcher {
             thumbFooterRows = 0
             appendDownsampledRowsToThumbnail(fromRGBA: rgba, srcWidth: width, startRow: 0, endRow: height)
 
-            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: 1.0)
         }
 
         guard let prevGray = lastFrameGray else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
 
         // Ignore left/right 6% margins to avoid scrollbars and subtle window border noise
@@ -111,14 +118,19 @@ public final class ImageStitcher {
 
         // 1. Detect sticky header & sticky footer by comparing identical top/bottom rows
         let minH = min(prevGray.height, gray.height)
-        let stickyTop = measureIdenticalTopRows(prev: prevGray, curr: gray, xStart: xStart, xEnd: xEnd, maxRows: minH / 3)
-        let stickyBottom = measureIdenticalBottomRows(prev: prevGray, curr: gray, xStart: xStart, xEnd: xEnd, maxRows: minH / 3)
+        let rawStickyTop = measureIdenticalTopRows(prev: prevGray, curr: gray, xStart: xStart, xEnd: xEnd, maxRows: minH / 3)
+        let rawStickyBottom = measureIdenticalBottomRows(prev: prevGray, curr: gray, xStart: xStart, xEnd: xEnd, maxRows: minH / 3)
+
+        // Avoid misidentifying uniform blank white margins as sticky headers/footers:
+        // Require a real boundary or internal texture/contrast before treating identical rows as sticky chrome.
+        let stickyTop = (rawStickyTop > 0 && hasNonUniformContent(frame: gray, startRow: 0, rowCount: rawStickyTop, xStart: xStart, xEnd: xEnd)) ? rawStickyTop : 0
+        let stickyBottom = (rawStickyBottom > 0 && hasNonUniformContent(frame: gray, startRow: gray.height - rawStickyBottom, rowCount: rawStickyBottom, xStart: xStart, xEnd: xEnd)) ? rawStickyBottom : 0
 
         // If almost the whole frame is identical, user hasn't scrolled (or reached bottom)
         let bodyStart = stickyTop
         let bodyEnd = minH - stickyBottom
         if bodyEnd - bodyStart < 16 {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
         }
 
         let fullDiff = meanAbsDiff(
@@ -128,7 +140,7 @@ public final class ImageStitcher {
             xStart: xStart, xEnd: xEnd
         )
         if fullDiff < 1.8 {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
         }
 
         // 2. Find vertical downward scroll offset `deltaY` such that:
@@ -144,12 +156,12 @@ public final class ImageStitcher {
         )
 
         guard let shift = searchResult, shift.deltaY > 0 else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: true, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: true, matchConfidence: 0)
         }
 
         let deltaY = shift.deltaY
         guard canvasHeight + deltaY <= maxTotalHeight else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: shift.confidence)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: shift.confidence)
         }
 
         // 3. Stitch newly revealed rows into canvas
@@ -165,7 +177,7 @@ public final class ImageStitcher {
                 thumbHeight -= thumbFooterRows
                 thumbFooterRows = 0
             }
-        } else if stickyBottom > 0, acceptedFrameCount == 1, stickyBottom < canvasHeight {
+        } else if stickyBottom > 0, _acceptedFrameCount == 1, stickyBottom < canvasHeight {
             // First scroll detected a sticky footer that was part of frame 1
             let trimBytes = stickyBottom * rowBytes
             stitchedRGBA.removeLast(trimBytes)
@@ -194,27 +206,23 @@ public final class ImageStitcher {
         detectedFooterHeight = stickyBottom
         if stickyBottom > 0 {
             let footerStartByte = (height - stickyBottom) * rowBytes
-            let footerSlice = Array(rgba[footerStartByte..<(height * rowBytes)])
-            stickyFooterRGBA = footerSlice
-            stitchedRGBA.append(contentsOf: footerSlice)
+            stitchedRGBA.append(contentsOf: rgba[footerStartByte..<(height * rowBytes)])
             canvasHeight += stickyBottom
             let beforeFooterThumbH = thumbHeight
             appendDownsampledRowsToThumbnail(fromRGBA: rgba, srcWidth: width, startRow: height - stickyBottom, endRow: height)
             thumbFooterRows = thumbHeight - beforeFooterThumbH
         } else {
-            stickyFooterRGBA = nil
             thumbFooterRows = 0
         }
 
         lastFrameGray = gray
-        lastFrameRGBA = rgba
         lastFrameHeight = height
-        acceptedFrameCount += 1
+        _acceptedFrameCount += 1
 
         return StitchUpdate(
             appendedPixels: actualAppended,
             totalHeight: canvasHeight,
-            frameCount: acceptedFrameCount,
+            frameCount: _acceptedFrameCount,
             wasDuplicate: false,
             matchFailed: false,
             matchConfidence: shift.confidence
@@ -222,67 +230,73 @@ public final class ImageStitcher {
     }
 
     public func makeStitchedImage() -> CGImage? {
-        guard canvasWidth > 0, canvasHeight > 0, stitchedRGBA.count == canvasWidth * canvasHeight * 4 else {
-            return nil
-        }
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        let data = Data(stitchedRGBA)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(
-            width: canvasWidth,
-            height: canvasHeight,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: canvasWidth * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
-    }
-
-    public var currentSize: CGSize {
-        CGSize(width: canvasWidth, height: canvasHeight)
-    }
-
-    /// Creates a fast preview thumbnail directly from the incremental thumbnail buffer (zero full-canvas copy!).
-    public func makePreviewThumbnail(maxWidth: Int = 240) -> CGImage? {
-        guard thumbWidth > 0, thumbHeight > 0, thumbRGBA.count == thumbWidth * thumbHeight * 4 else {
-            return nil
-        }
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        let data = Data(thumbRGBA)
-        guard let provider = CGDataProvider(data: data as CFData),
-              let thumbImg = CGImage(
-                width: thumbWidth,
-                height: thumbHeight,
+        lock.withLock {
+            guard canvasWidth > 0, canvasHeight > 0, stitchedRGBA.count == canvasWidth * canvasHeight * 4 else {
+                return nil
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            let data = Data(stitchedRGBA)
+            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+            return CGImage(
+                width: canvasWidth,
+                height: canvasHeight,
                 bitsPerComponent: 8,
                 bitsPerPixel: 32,
-                bytesPerRow: thumbWidth * 4,
+                bytesPerRow: canvasWidth * 4,
                 space: colorSpace,
                 bitmapInfo: bitmapInfo,
                 provider: provider,
                 decode: nil,
                 shouldInterpolate: true,
                 intent: .defaultIntent
-              ) else { return nil }
+            )
+        }
+    }
 
-        if thumbWidth <= maxWidth { return thumbImg }
-        let ratio = CGFloat(maxWidth) / CGFloat(thumbWidth)
-        let targetW = max(16, maxWidth)
-        let targetH = max(16, Int((CGFloat(thumbHeight) * ratio).rounded()))
-        guard let ctx = CGContext(
-            data: nil, width: targetW, height: targetH,
-            bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return thumbImg }
-        ctx.interpolationQuality = .medium
-        ctx.draw(thumbImg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
-        return ctx.makeImage()
+    public var currentSize: CGSize {
+        lock.withLock {
+            CGSize(width: canvasWidth, height: canvasHeight)
+        }
+    }
+
+    /// Creates a fast preview thumbnail directly from the incremental thumbnail buffer (zero full-canvas copy!).
+    public func makePreviewThumbnail(maxWidth: Int = 240) -> CGImage? {
+        lock.withLock {
+            guard thumbWidth > 0, thumbHeight > 0, thumbRGBA.count == thumbWidth * thumbHeight * 4 else {
+                return nil
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            let data = Data(thumbRGBA)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let thumbImg = CGImage(
+                    width: thumbWidth,
+                    height: thumbHeight,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: thumbWidth * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo,
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                  ) else { return nil }
+
+            if thumbWidth <= maxWidth { return thumbImg }
+            let ratio = CGFloat(maxWidth) / CGFloat(thumbWidth)
+            let targetW = max(16, maxWidth)
+            let targetH = max(16, Int((CGFloat(thumbHeight) * ratio).rounded()))
+            guard let ctx = CGContext(
+                data: nil, width: targetW, height: targetH,
+                bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return thumbImg }
+            ctx.interpolationQuality = .medium
+            ctx.draw(thumbImg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return ctx.makeImage()
+        }
     }
 
     private func appendDownsampledRowsToThumbnail(fromRGBA rgba: [UInt8], srcWidth: Int, startRow: Int, endRow: Int) {
@@ -420,6 +434,33 @@ public final class ImageStitcher {
             let confidence = max(0, min(1, 1.0 - (refinedMAD / 40.0)))
             return ShiftMatch(deltaY: refinedDelta, confidence: confidence)
         }
+    }
+
+    private func hasNonUniformContent(frame: GrayFrame, startRow: Int, rowCount: Int, xStart: Int, xEnd: Int) -> Bool {
+        guard rowCount >= 4 else { return false }
+        let endRow = min(frame.height, startRow + rowCount)
+        var minLum = 255
+        var maxLum = 0
+        var y = startRow
+        while y < endRow {
+            let base = y * frame.width
+            var x = xStart
+            while x < xEnd {
+                let lum = Int(frame.pixels[base + x])
+                if lum < minLum { minLum = lum }
+                if lum > maxLum { maxLum = lum }
+                if maxLum - minLum >= 12 {
+                    return true
+                }
+                x += 3
+            }
+            y += 2
+        }
+        // Also check boundary contrast against adjacent body row (for solid-color header/footer bars like dark navbars)
+        let adjacentRow = (startRow == 0) ? min(frame.height - 1, endRow + 1) : max(0, startRow - 2)
+        let insideRow = (startRow == 0) ? max(0, endRow - 2) : min(frame.height - 1, startRow + 1)
+        let boundaryDiff = rowDiff(prev: frame, prevRow: insideRow, curr: frame, currRow: adjacentRow, xStart: xStart, xEnd: xEnd)
+        return boundaryDiff >= 10.0
     }
 
     private func measureIdenticalTopRows(prev: GrayFrame, curr: GrayFrame, xStart: Int, xEnd: Int, maxRows: Int) -> Int {

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.2.0)"
-        required: true
-        default: "v1.2.0"
+        description: "Release tag (e.g. v1.2.2; leave blank to use VERSION file)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Print toolchain info
         run: |
@@ -27,10 +29,27 @@ jobs:
           xcodebuild -version || true
           xcrun --show-sdk-version || true
 
+      - name: Resolve release version & tag
+        id: ver
+        run: |
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${{ github.event.inputs.tag }}"
+            TAG="${RAW_TAG:-v${FILE_VER}}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved TAG=${TAG}, APP_VERSION=${CLEAN_VER}"
+
       - name: Run core self-tests
         run: swift run LumiShotSelfTest
 
       - name: Build Universal App, DMG & SHA256
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -o pipefail
           chmod +x scripts/bundle.sh scripts/generate_icon.swift
@@ -48,24 +67,22 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ github.event.inputs.tag }}"
-          fi
-          DMG_FILE="$(ls dist/LumiShot-*-universal.dmg | head -n 1)"
+          DMG_FILE="$(ls dist/LumiShot-${APP_VERSION}-universal.dmg | head -n 1)"
           SHA_FILE="${DMG_FILE}.sha256"
 
-          NOTES=$(cat <<'EOF'
-          ## LumiShot 免费开源 macOS 截图 / 美化 / 长截图 / 录屏工具
+          # Extract section for current tag from CHANGELOG.md (fallback to summary if not found)
+          CHANGELOG_SECTION="$(awk -v tag="$TAG" '
+            $0 ~ "^## \\[" tag "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md)"
 
-          - **区域 & 窗口智能截图**：默认快捷键 `Option + A` (`⌥A`)，支持**延时 3 秒 / 5 秒截图**、**快捷键冲突主动检测提示**、多显示器选区自动互斥、像素放大镜 & 取色器（按 `C` 复制 HEX）
-          - **可二次编辑的完整标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、马赛克、高斯模糊（支持**矩形打码模式** / `Shift` 拖框）、序号、底色文字标签；选中标注可拖动移动、**拖拽四角/起止点缩放**、改色、双击改文字或 `Delete` 单删
-          - **一键截图美化**：8 套渐变背景 + 圆角阴影 + macOS 深/浅色窗口标题栏
-          - **滚动长截图 + 侧边实时预览 + 裁边微调**：实时缩略图预览、滑太快提醒、自动处理固定顶栏/底栏，预览窗支持**顶部/底部快速裁边**
-          - **屏幕录制（MP4 / GIF + 系统内录）**：3-2-1 倒计时、系统内录、可选麦克风、**点击高亮涟漪 & 快捷键按键提示**、录完右下角可拖拽迷你预览浮窗支持 **MP4 一键转 GIF**
-          - **桌面置顶贴图 + 离线 OCR / 二维码 + 最近 20 条截图历史 + 开机自启 + 检查更新**
+          INSTALL_FOOTER=$(cat <<'EOF'
 
+          ---
           ### 安装说明（Apple Silicon & Intel 通用，需 macOS 14.0+）
           1. 下载下方 `universal.dmg`（附 `.sha256` 校验文件），打开后将 `LumiShot.app` 拖入 `Applications` 文件夹。
           2. 首次打开如提示“无法验证开发者”或“已损坏”（免费开源未购苹果付费公证证书），在「终端」执行一次以下命令即可：
@@ -75,6 +92,12 @@ jobs:
           3. 首次截图/录屏时，请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 **LumiShot**。
           EOF
           )
+
+          if [[ -n "$(echo "$CHANGELOG_SECTION" | tr -d '[:space:]')" ]]; then
+            NOTES="## LumiShot ${TAG} 更新内容"$'\n'"${CHANGELOG_SECTION}"$'\n'"${INSTALL_FOOTER}"
+          else
+            NOTES="## LumiShot ${TAG}"$'\n\n'"免费开源、100% 本地离线的 macOS 原生截图 / 标注 / 美化 / 贴图 / OCR / 滚动长截图 / 录屏工具。${INSTALL_FOOTER}"
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DMG_FILE" "$SHA_FILE" --clobber

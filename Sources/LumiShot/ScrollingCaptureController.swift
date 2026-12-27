@@ -55,6 +55,8 @@ public final class ScrollingCaptureController {
 
     private var targetRect: CGRect = .zero
     private let stitcher = ImageStitcher()
+    private var captureSession: ScreenCaptureService.ScrollingRegionCaptureSession?
+    private var inFlightCaptureTask: Task<Void, Never>?
     private var borderWindow: RegionBorderWindow?
     private var hudPanel: NSPanel?
     private var sidebarPreviewPanel: ScrollingSidebarPreviewPanel?
@@ -76,6 +78,7 @@ public final class ScrollingCaptureController {
         guard !isActive else { return }
         isActive = true
         targetRect = appKitRect
+        captureSession = nil
         stitcher.reset()
         isPaused = false
         isAutoScrolling = false
@@ -94,11 +97,16 @@ public final class ScrollingCaptureController {
         // Show floating control HUD
         buildAndShowHUD(near: appKitRect)
 
-        // Capture initial frame immediately, then poll every 160ms
-        captureNextFrame()
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.captureNextFrame()
+        // Prepare cached SCContentFilter once for the whole scrolling session, then poll every 160ms
+        Task { @MainActor [weak self] in
+            guard let self, self.isActive else { return }
+            self.captureSession = try? await ScreenCaptureService.shared.makeScrollingRegionSession(appKitRect: appKitRect)
+            guard self.isActive else { return }
+            self.captureNextFrame()
+            self.captureTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.captureNextFrame()
+                }
             }
         }
     }
@@ -220,16 +228,25 @@ public final class ScrollingCaptureController {
         guard isActive, !isPaused, !isCapturingFrame else { return }
         isCapturingFrame = true
         let rect = targetRect
+        let cachedSession = captureSession
 
-        Task { [weak self, stitcher] in
+        inFlightCaptureTask = Task { [weak self, stitcher] in
             defer {
                 Task { @MainActor [weak self] in
                     self?.isCapturingFrame = false
                 }
             }
-            guard let cgImg = try? await ScreenCaptureService.shared.captureRegion(appKitRect: rect) else { return }
+            guard !Task.isCancelled else { return }
 
-            // Perform stitching off main actor to keep scrolling buttery smooth
+            let cgImg: CGImage?
+            if let session = cachedSession {
+                cgImg = try? await session.captureFrame()
+            } else {
+                cgImg = try? await ScreenCaptureService.shared.captureRegion(appKitRect: rect)
+            }
+            guard let cgImg, !Task.isCancelled else { return }
+
+            // Perform thread-safe stitching off main actor to keep scrolling buttery smooth
             let (update, previewThumb) = await Task.detached(priority: .userInitiated) { () -> (ImageStitcher.StitchUpdate, CGImage?) in
                 let upd = stitcher.appendFrame(cgImg)
                 let thumb = (!upd.wasDuplicate && !upd.matchFailed) ? stitcher.makePreviewThumbnail(maxWidth: 260) : nil
@@ -240,19 +257,19 @@ public final class ScrollingCaptureController {
                 guard let self, self.isActive else { return }
                 if update.matchFailed {
                     self.statusLabel?.textColor = .systemOrange
-                    self.statusLabel?.stringValue = "滚动过快或遇空白区，请放慢或略微回滚"
+                    self.statusLabel?.stringValue = L10n.tr("滚动过快或遇空白区，请放慢或略微回滚", "Scrolling too fast or blank area—slow down slightly")
                 } else if update.wasDuplicate {
                     self.consecutiveDuplicateCount += 1
                     if self.isAutoScrolling && self.consecutiveDuplicateCount >= 8 {
                         // Reached bottom during auto-scroll
                         self.stopAutoScroll()
                         self.statusLabel?.textColor = .systemGreen
-                        self.statusLabel?.stringValue = "已到达底部 · 高度 \(update.totalHeight)px（点击完成）"
+                        self.statusLabel?.stringValue = L10n.tr("已到达底部 · 高度 \(update.totalHeight)px（点击完成）", "Reached bottom · Height \(update.totalHeight)px (Click Done)")
                     }
                 } else {
                     self.consecutiveDuplicateCount = 0
                     self.statusLabel?.textColor = .white
-                    self.statusLabel?.stringValue = "已拼接 \(update.frameCount) 帧 · 高度 \(update.totalHeight)px"
+                    self.statusLabel?.stringValue = L10n.tr("已拼接 \(update.frameCount) 帧 · 高度 \(update.totalHeight)px", "Stitched \(update.frameCount) frames · \(update.totalHeight)px")
                     if let thumb = previewThumb {
                         self.sidebarPreviewPanel?.update(thumbnail: thumb, totalHeight: update.totalHeight, frameCount: update.frameCount)
                     }
@@ -323,13 +340,15 @@ public final class ScrollingCaptureController {
     }
 
     private func finishCapture() {
+        inFlightCaptureTask?.cancel()
+        inFlightCaptureTask = nil
         let finalImage = stitcher.makeStitchedImage()
         cleanup()
         guard let img = finalImage else {
-            FloatingHUDToast.show("未捕获到长截图内容", icon: "exclamationmark.circle")
+            FloatingHUDToast.show(L10n.tr("未捕获到长截图内容", "No scrolling screenshot captured"), icon: "exclamationmark.circle")
             return
         }
-        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "滚动长截图")
+        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("滚动长截图", "Scrolling Capture"))
         LongImagePreviewController.present(cgImage: img)
     }
 
@@ -341,6 +360,9 @@ public final class ScrollingCaptureController {
         stopAutoScroll()
         captureTimer?.invalidate()
         captureTimer = nil
+        inFlightCaptureTask?.cancel()
+        inFlightCaptureTask = nil
+        captureSession = nil
         borderWindow?.orderOut(nil)
         borderWindow = nil
         sidebarPreviewPanel?.orderOut(nil)
@@ -461,6 +483,7 @@ private final class LongImagePreviewController: NSWindowController {
 
     private let originalImage: CGImage
     private var croppedImage: CGImage
+    private var closeObserver: NSObjectProtocol?
     private let scrollView = NSScrollView()
     private let imageView = NSImageView()
     private let dimLabel = NSTextField(labelWithString: "")
@@ -471,18 +494,29 @@ private final class LongImagePreviewController: NSWindowController {
     static func present(cgImage: CGImage) {
         let controller = LongImagePreviewController(cgImage: cgImage)
         openControllers.append(controller)
-        NotificationCenter.default.addObserver(
+        controller.closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: controller.window,
             queue: .main
         ) { _ in
             Task { @MainActor in
+                if let obs = controller.closeObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    controller.closeObserver = nil
+                }
                 openControllers.removeAll(where: { $0 === controller })
             }
         }
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     private init(cgImage: CGImage) {
