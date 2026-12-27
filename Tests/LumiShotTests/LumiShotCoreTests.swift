@@ -118,28 +118,57 @@ do {
     expect(reloaded.combo(for: .scrollingCapture) == custom, "Custom shortcut persists across reload")
 }
 
-// 2. Annotation Rendering + Mosaic Pixelation
+// 2. Annotation Rendering + Mosaic + Gaussian Blur + HitTest + Translate
 do {
-    let base = makeSyntheticImage(width: 200, height: 120, yOffset: 0)
+    let base = makeSyntheticImage(width: 240, height: 150, yOffset: 0)
+    var arrow = AnnotationItem(tool: .arrow, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 140, y: 100), lineWidth: 4, color: .blue)
+    expect(AnnotationRenderer.hitTest(point: CGPoint(x: 80, y: 60), item: arrow), "HitTest detects point on arrow shaft")
+    expect(!AnnotationRenderer.hitTest(point: CGPoint(x: 200, y: 20), item: arrow), "HitTest rejects distant point from arrow")
+    arrow.translate(dx: 15, dy: -10)
+    expect(arrow.startPoint == CGPoint(x: 35, y: 10) && arrow.endPoint == CGPoint(x: 155, y: 90), "Annotation translate shifts start/end accurately")
+
+    let textBadge = AnnotationItem(tool: .text, startPoint: CGPoint(x: 40, y: 50), text: "LumiShot", fontSize: 18, color: .red, hasTextBackground: true)
+    expect(AnnotationRenderer.hitTest(point: CGPoint(x: 60, y: 58), item: textBadge), "HitTest detects point inside text badge")
+
     let items: [AnnotationItem] = [
         AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 10, y: 10), endPoint: CGPoint(x: 90, y: 60), lineWidth: 3, color: .red),
-        AnnotationItem(tool: .arrow, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 140, y: 100), lineWidth: 4, color: .blue),
+        arrow,
         AnnotationItem(tool: .counter, startPoint: CGPoint(x: 150, y: 40), color: .green, counterNumber: 1),
         AnnotationItem(tool: .mosaic, points: [CGPoint(x: 30, y: 80), CGPoint(x: 120, y: 80)], lineWidth: 4),
-        AnnotationItem(tool: .text, startPoint: CGPoint(x: 40, y: 50), text: "LumiShot", fontSize: 18, color: .yellow)
+        AnnotationItem(tool: .blur, points: [CGPoint(x: 40, y: 110), CGPoint(x: 180, y: 110)], lineWidth: 5),
+        textBadge
     ]
-    let rendered = AnnotationRenderer.renderFinalImage(baseImage: base, selectionSize: CGSize(width: 200, height: 120), annotations: items)
-    expect(rendered != nil && rendered?.width == 200 && rendered?.height == 120, "Annotation + mosaic renders exact output size")
+    let blurred = AnnotationRenderer.makeBlurredImage(from: base, radius: 12)
+    expect(blurred != nil && blurred?.width == 240 && blurred?.height == 150, "Gaussian blur generates exact same dimensions")
+
+    let rendered = AnnotationRenderer.renderFinalImage(baseImage: base, selectionSize: CGSize(width: 240, height: 150), annotations: items)
+    expect(rendered != nil && rendered?.width == 240 && rendered?.height == 150, "Annotation + mosaic + blur + text badge renders exact output size")
 }
 
-// 3. Scrolling Stitcher (Standard Document)
+// 3. One-Click Beautify Renderer
+do {
+    let base = makeSyntheticImage(width: 300, height: 200, yOffset: 0)
+    let cfg = BeautifyConfig(preset: BeautifyGradientPreset.presets[0], padding: 48, cornerRadius: 16, shadowIntensity: 0.7, showWindowChrome: true, darkWindowChrome: true)
+    let out = BeautifyRenderer.render(image: base, config: cfg)
+    expect(out != nil && (out?.width ?? 0) > 300 && (out?.height ?? 0) > 200, "Beautify renderer expands canvas with gradient, padding and window chrome")
+}
+
+// 4. Semantic Version Comparator
+do {
+    expect(SemanticVersionComparator.isNewer(remote: "v1.1.0", than: "1.0.0"), "v1.1.0 is newer than 1.0.0")
+    expect(SemanticVersionComparator.isNewer(remote: "1.10.0", than: "1.2.9"), "1.10.0 is newer than 1.2.9")
+    expect(!SemanticVersionComparator.isNewer(remote: "v1.1.0", than: "1.1.0"), "v1.1.0 is not newer than 1.1.0")
+    expect(!SemanticVersionComparator.isNewer(remote: "v1.0.9", than: "1.1.0"), "v1.0.9 is not newer than 1.1.0")
+}
+
+// 5. Scrolling Stitcher (Standard Document + Thumbnail)
 do {
     let stitcher = ImageStitcher()
     let offsets = [0, 150, 320, 500]
     for (idx, off) in offsets.enumerated() {
         let frame = makeSyntheticImage(width: 240, height: 300, yOffset: off)
         let update = stitcher.appendFrame(frame)
-        expect(!update.wasDuplicate, "Scroll frame \(idx) accepted (delta=\(update.appendedPixels))")
+        expect(!update.wasDuplicate && !update.matchFailed, "Scroll frame \(idx) accepted (delta=\(update.appendedPixels))")
         if idx > 0 {
             let expected = off - offsets[idx - 1]
             expect(abs(update.appendedPixels - expected) <= 2, "Frame \(idx) shift \(update.appendedPixels) matches expected \(expected)")
@@ -150,9 +179,12 @@ do {
 
     let finalImg = stitcher.makeStitchedImage()
     expect(finalImg != nil && abs((finalImg?.height ?? 0) - 800) <= 4, "Final stitched height \(finalImg?.height ?? 0) matches expected 800")
+
+    let thumb = stitcher.makePreviewThumbnail(maxWidth: 120)
+    expect(thumb != nil && (thumb?.width ?? 0) == 120, "Live sidebar preview thumbnail downscales cleanly to 120px width")
 }
 
-// 4. Scrolling Stitcher with Sticky Header & Sticky Footer
+// 6. Scrolling Stitcher with Sticky Header & Sticky Footer
 do {
     let stitcher = ImageStitcher()
     for off in [0, 140, 290] {

@@ -57,6 +57,7 @@ public final class ScrollingCaptureController {
     private let stitcher = ImageStitcher()
     private var borderWindow: RegionBorderWindow?
     private var hudPanel: NSPanel?
+    private var sidebarPreviewPanel: ScrollingSidebarPreviewPanel?
     private var statusLabel: NSTextField?
     private var autoScrollButton: NSButton?
     private var pauseButton: NSButton?
@@ -84,6 +85,11 @@ public final class ScrollingCaptureController {
         let border = RegionBorderWindow(targetAppKitRect: appKitRect, borderColor: .systemGreen)
         border.orderFrontRegardless()
         borderWindow = border
+
+        // Show live side preview thumbnail bar next to selection
+        let previewBar = ScrollingSidebarPreviewPanel(near: appKitRect)
+        previewBar.orderFrontRegardless()
+        sidebarPreviewPanel = previewBar
 
         // Show floating control HUD
         buildAndShowHUD(near: appKitRect)
@@ -224,22 +230,32 @@ public final class ScrollingCaptureController {
             guard let cgImg = try? await ScreenCaptureService.shared.captureRegion(appKitRect: rect) else { return }
 
             // Perform stitching off main actor to keep scrolling buttery smooth
-            let update = await Task.detached(priority: .userInitiated) {
-                stitcher.appendFrame(cgImg)
+            let (update, previewThumb) = await Task.detached(priority: .userInitiated) { () -> (ImageStitcher.StitchUpdate, CGImage?) in
+                let upd = stitcher.appendFrame(cgImg)
+                let thumb = (!upd.wasDuplicate && !upd.matchFailed) ? stitcher.makePreviewThumbnail(maxWidth: 260) : nil
+                return (upd, thumb)
             }.value
 
             await MainActor.run { [weak self] in
                 guard let self, self.isActive else { return }
-                if update.wasDuplicate {
+                if update.matchFailed {
+                    self.statusLabel?.textColor = .systemOrange
+                    self.statusLabel?.stringValue = "滚动过快或遇空白区，请放慢或略微回滚"
+                } else if update.wasDuplicate {
                     self.consecutiveDuplicateCount += 1
                     if self.isAutoScrolling && self.consecutiveDuplicateCount >= 8 {
                         // Reached bottom during auto-scroll
                         self.stopAutoScroll()
+                        self.statusLabel?.textColor = .systemGreen
                         self.statusLabel?.stringValue = "已到达底部 · 高度 \(update.totalHeight)px（点击完成）"
                     }
                 } else {
                     self.consecutiveDuplicateCount = 0
+                    self.statusLabel?.textColor = .white
                     self.statusLabel?.stringValue = "已拼接 \(update.frameCount) 帧 · 高度 \(update.totalHeight)px"
+                    if let thumb = previewThumb {
+                        self.sidebarPreviewPanel?.update(thumbnail: thumb, totalHeight: update.totalHeight, frameCount: update.frameCount)
+                    }
                 }
             }
         }
@@ -313,6 +329,7 @@ public final class ScrollingCaptureController {
             FloatingHUDToast.show("未捕获到长截图内容", icon: "exclamationmark.circle")
             return
         }
+        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "滚动长截图")
         LongImagePreviewController.present(cgImage: img)
     }
 
@@ -326,6 +343,8 @@ public final class ScrollingCaptureController {
         captureTimer = nil
         borderWindow?.orderOut(nil)
         borderWindow = nil
+        sidebarPreviewPanel?.orderOut(nil)
+        sidebarPreviewPanel = nil
         hudPanel?.orderOut(nil)
         hudPanel = nil
         statusLabel = nil
@@ -333,6 +352,103 @@ public final class ScrollingCaptureController {
         pauseButton = nil
         isActive = false
         isCapturingFrame = false
+    }
+}
+
+/// Narrow floating live-preview sidebar anchored beside the scrolling region.
+@MainActor
+private final class ScrollingSidebarPreviewPanel: NSPanel {
+    private let scrollView = NSScrollView()
+    private let imageView = NSImageView()
+    private let footerLabel = NSTextField(labelWithString: "实时预览")
+
+    init(near targetRect: CGRect) {
+        let panelW: CGFloat = 148
+        let panelH: CGFloat = min(max(240, targetRect.height), 480)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: targetRect.midX, y: targetRect.midY)) }) ?? NSScreen.main
+        let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        var px = targetRect.maxX + 14
+        if px + panelW > sf.maxX - 8 {
+            px = max(sf.minX + 8, targetRect.minX - panelW - 14)
+        }
+        var py = targetRect.maxY - panelH
+        py = min(max(sf.minY + 12, py), sf.maxY - panelH - 12)
+
+        super.init(
+            contentRect: NSRect(x: px, y: py, width: panelW, height: panelH),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .statusBar
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.ignoresMouseEvents = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        buildUI()
+    }
+
+    private func buildUI() {
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 10
+        bg.layer?.borderWidth = 0.8
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: bg.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
+        ])
+
+        let title = NSTextField(labelWithString: "长图实时预览")
+        title.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = NSColor.white.withAlphaComponent(0.85)
+        title.alignment = .center
+        stack.addArrangedSubview(title)
+
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor.black.withAlphaComponent(0.25)
+        scrollView.wantsLayer = true
+        scrollView.layer?.cornerRadius = 6
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        scrollView.documentView = imageView
+        stack.addArrangedSubview(scrollView)
+
+        footerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        footerLabel.textColor = NSColor.systemGreen
+        footerLabel.alignment = .center
+        stack.addArrangedSubview(footerLabel)
+
+        contentView = bg
+    }
+
+    func update(thumbnail: CGImage, totalHeight: Int, frameCount: Int) {
+        let displayW = max(100, scrollView.contentView.bounds.width)
+        let aspect = CGFloat(thumbnail.height) / max(1, CGFloat(thumbnail.width))
+        let displayH = displayW * aspect
+        imageView.image = NSImage(cgImage: thumbnail, size: NSSize(width: displayW, height: displayH))
+        imageView.frame = NSRect(x: 0, y: 0, width: displayW, height: displayH)
+        // Auto scroll to bottom so user always sees the newly stitched section
+        imageView.scroll(NSPoint(x: 0, y: 0))
+        footerLabel.stringValue = "\(frameCount) 帧 · \(totalHeight)px"
     }
 }
 
@@ -424,6 +540,11 @@ private final class LongImagePreviewController: NSWindowController {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         topBar.addArrangedSubview(spacer)
 
+        let beautifyBtn = NSButton(title: "一键美化", target: self, action: #selector(beautifyImage))
+        beautifyBtn.bezelStyle = .rounded
+        beautifyBtn.controlSize = .small
+        topBar.addArrangedSubview(beautifyBtn)
+
         let ocrBtn = NSButton(title: "OCR 文字", target: self, action: #selector(runOCR))
         ocrBtn.bezelStyle = .rounded
         ocrBtn.controlSize = .small
@@ -502,6 +623,10 @@ private final class LongImagePreviewController: NSWindowController {
         if let doc = scrollView.documentView {
             doc.scroll(NSPoint(x: 0, y: max(0, doc.bounds.height - scrollView.contentView.bounds.height)))
         }
+    }
+
+    @objc private func beautifyImage() {
+        BeautifyWindowController.present(cgImage: cgImage)
     }
 
     @objc private func runOCR() {

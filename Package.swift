@@ -29,7 +29,8 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("ServiceManagement")
             ]
         ),
         .executableTarget(

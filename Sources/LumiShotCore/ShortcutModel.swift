@@ -192,6 +192,10 @@ public final class AppSettingsStore: ObservableObject {
         didSet { defaults.set(playCaptureSound, forKey: "lumishot.playCaptureSound") }
     }
 
+    @Published public var recordingCountdown: Bool {
+        didSet { defaults.set(recordingCountdown, forKey: "lumishot.recordingCountdown") }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -234,6 +238,12 @@ public final class AppSettingsStore: ObservableObject {
             self.playCaptureSound = true
         } else {
             self.playCaptureSound = defaults.bool(forKey: "lumishot.playCaptureSound")
+        }
+
+        if defaults.object(forKey: "lumishot.recordingCountdown") == nil {
+            self.recordingCountdown = true
+        } else {
+            self.recordingCountdown = defaults.bool(forKey: "lumishot.recordingCountdown")
         }
 
         // Load shortcuts

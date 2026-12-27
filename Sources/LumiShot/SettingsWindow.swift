@@ -23,10 +23,13 @@ public final class SettingsWindowController: NSWindowController {
     private var saveDirLabel: NSTextField!
     private var imageFormatPopup: NSPopUpButton!
     private var soundCheckbox: NSButton!
+    private var launchAtLoginCheckbox: NSButton!
+    private var launchStatusLabel: NSTextField!
 
     // Recording UI controls
     private var videoFormatPopup: NSPopUpButton!
     private var fpsPopup: NSPopUpButton!
+    private var countdownCheckbox: NSButton!
     private var sysAudioCheckbox: NSButton!
     private var micCheckbox: NSButton!
     private var cursorCheckbox: NSButton!
@@ -317,6 +320,19 @@ public final class SettingsWindowController: NSWindowController {
         soundCheckbox = NSButton(checkboxWithTitle: "截图复制或保存时播放提示音", target: self, action: #selector(soundToggled))
         stack.addArrangedSubview(soundCheckbox)
 
+        // Launch at Login
+        let launchRow = NSStackView()
+        launchRow.orientation = .horizontal
+        launchRow.spacing = 10
+        launchAtLoginCheckbox = NSButton(checkboxWithTitle: "开机登录时自动启动 LumiShot", target: self, action: #selector(launchAtLoginToggled))
+        launchRow.addArrangedSubview(launchAtLoginCheckbox)
+
+        launchStatusLabel = NSTextField(labelWithString: "")
+        launchStatusLabel.font = NSFont.systemFont(ofSize: 11.5)
+        launchStatusLabel.textColor = .secondaryLabelColor
+        launchRow.addArrangedSubview(launchStatusLabel)
+        stack.addArrangedSubview(launchRow)
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
         stack.addArrangedSubview(spacer)
@@ -335,12 +351,25 @@ public final class SettingsWindowController: NSWindowController {
         settings.playCaptureSound = (soundCheckbox.state == .on)
     }
 
+    @objc private func launchAtLoginToggled() {
+        let enable = (launchAtLoginCheckbox.state == .on)
+        if let err = LaunchAtLoginManager.setEnabled(enable) {
+            let alert = NSAlert()
+            alert.messageText = "设置开机自启动失败"
+            alert.informativeText = "\(err.localizedDescription)\n\n请确认 LumiShot.app 已位于 /Applications 目录中。"
+            alert.runModal()
+        }
+        refreshGeneralUI()
+    }
+
     private func refreshGeneralUI() {
         saveDirLabel.stringValue = settings.saveDirectoryPath
         if let idx = ImageSaveFormat.allCases.firstIndex(of: settings.imageFormat) {
             imageFormatPopup.selectItem(at: idx)
         }
         soundCheckbox.state = settings.playCaptureSound ? .on : .off
+        launchAtLoginCheckbox.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        launchStatusLabel.stringValue = "(\(LaunchAtLoginManager.statusDescription))"
     }
 
     // MARK: - Tab 3: Recording
@@ -388,6 +417,9 @@ public final class SettingsWindowController: NSWindowController {
         fpsRow.addArrangedSubview(fpsPopup)
         stack.addArrangedSubview(fpsRow)
 
+        countdownCheckbox = NSButton(checkboxWithTitle: "开始录屏前显示 3-2-1 倒计时", target: self, action: #selector(recordingCheckboxesChanged))
+        stack.addArrangedSubview(countdownCheckbox)
+
         sysAudioCheckbox = NSButton(checkboxWithTitle: "录制系统内部声音（原生内录，无需虚拟声卡）", target: self, action: #selector(recordingCheckboxesChanged))
         stack.addArrangedSubview(sysAudioCheckbox)
 
@@ -426,6 +458,7 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func recordingCheckboxesChanged() {
+        settings.recordingCountdown = (countdownCheckbox.state == .on)
         settings.recordSystemAudio = (sysAudioCheckbox.state == .on)
         settings.recordMicrophone = (micCheckbox.state == .on)
         settings.showCursorInRecording = (cursorCheckbox.state == .on)
@@ -443,6 +476,7 @@ public final class SettingsWindowController: NSWindowController {
         sysAudioCheckbox.isEnabled = !isGIF
         micCheckbox.isEnabled = !isGIF
 
+        countdownCheckbox.state = settings.recordingCountdown ? .on : .off
         sysAudioCheckbox.state = settings.recordSystemAudio ? .on : .off
         micCheckbox.state = settings.recordMicrophone ? .on : .off
         cursorCheckbox.state = settings.showCursorInRecording ? .on : .off
@@ -509,11 +543,19 @@ public final class SettingsWindowController: NSWindowController {
         }
         footer.addArrangedSubview(refreshBtn)
 
+        let updateBtn = ActionButton()
+        updateBtn.title = "检查更新"
+        updateBtn.bezelStyle = .rounded
+        updateBtn.onClick = {
+            UpdateChecker.shared.checkForUpdates(silentIfLatest: false)
+        }
+        footer.addArrangedSubview(updateBtn)
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         footer.addArrangedSubview(spacer)
 
-        let about = NSTextField(labelWithString: "LumiShot 1.0.0 · 免费原生离线工具")
+        let about = NSTextField(labelWithString: "LumiShot v\(UpdateChecker.currentVersion) · MIT 免费开源")
         about.font = NSFont.systemFont(ofSize: 11.5)
         about.textColor = .secondaryLabelColor
         footer.addArrangedSubview(about)

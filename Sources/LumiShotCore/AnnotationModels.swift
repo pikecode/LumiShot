@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreImage
 import AppKit
 
 public enum AnnotationTool: String, CaseIterable, Identifiable {
@@ -11,6 +12,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
     case freehand
     case highlighter
     case mosaic
+    case blur
     case counter
     case text
 
@@ -18,7 +20,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
 
     public var label: String {
         switch self {
-        case .none: return "选区"
+        case .none: return "选择 / 移动标注"
         case .rectangle: return "矩形"
         case .ellipse: return "椭圆"
         case .arrow: return "箭头"
@@ -26,6 +28,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
         case .freehand: return "画笔"
         case .highlighter: return "荧光笔"
         case .mosaic: return "马赛克"
+        case .blur: return "高斯模糊"
         case .counter: return "序号"
         case .text: return "文字"
         }
@@ -41,6 +44,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
         case .freehand: return "pencil.tip"
         case .highlighter: return "highlighter"
         case .mosaic: return "checkerboard.rectangle"
+        case .blur: return "drop.halffull"
         case .counter: return "1.circle.fill"
         case .text: return "textformat"
         }
@@ -94,6 +98,7 @@ public struct AnnotationItem: Identifiable, Equatable {
     public var color: RGBAColor
     public var counterNumber: Int
     public var mosaicBlockSize: CGFloat
+    public var hasTextBackground: Bool
 
     public init(
         id: UUID = UUID(),
@@ -106,7 +111,8 @@ public struct AnnotationItem: Identifiable, Equatable {
         lineWidth: CGFloat = 3,
         color: RGBAColor = .red,
         counterNumber: Int = 1,
-        mosaicBlockSize: CGFloat = 10
+        mosaicBlockSize: CGFloat = 10,
+        hasTextBackground: Bool = false
     ) {
         self.id = id
         self.tool = tool
@@ -119,18 +125,32 @@ public struct AnnotationItem: Identifiable, Equatable {
         self.color = color
         self.counterNumber = counterNumber
         self.mosaicBlockSize = mosaicBlockSize
+        self.hasTextBackground = hasTextBackground
+    }
+
+    public mutating func translate(dx: CGFloat, dy: CGFloat) {
+        startPoint.x += dx
+        startPoint.y += dy
+        endPoint.x += dx
+        endPoint.y += dy
+        for i in 0..<points.count {
+            points[i].x += dx
+            points[i].y += dy
+        }
     }
 }
 
 public enum AnnotationRenderer {
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     /// Renders an annotation inside an AppKit-coordinate CGContext whose origin is the selection's bottom-left.
-    /// `baseImage` is the cropped image corresponding to `selectionSize` (used for real pixelation mosaic).
     public static func draw(
         item: AnnotationItem,
         in ctx: CGContext,
         selectionSize: CGSize,
         baseImage: CGImage?,
-        mosaicImage: CGImage?
+        mosaicImage: CGImage?,
+        blurredImage: CGImage? = nil
     ) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -189,14 +209,108 @@ public enum AnnotationRenderer {
             ctx.strokePath()
 
         case .mosaic:
-            drawMosaic(item: item, in: ctx, selectionSize: selectionSize, mosaicImage: mosaicImage ?? baseImage)
+            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: mosaicImage ?? baseImage)
+
+        case .blur:
+            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: blurredImage ?? mosaicImage ?? baseImage)
 
         case .counter:
             drawCounter(at: item.startPoint, number: item.counterNumber, color: item.color, size: max(24, item.lineWidth * 6.5), in: ctx)
 
         case .text:
             guard !item.text.isEmpty else { break }
-            drawText(item.text, at: item.startPoint, fontSize: item.fontSize, color: item.color, in: ctx)
+            drawText(item.text, at: item.startPoint, fontSize: item.fontSize, color: item.color, hasBackground: item.hasTextBackground, in: ctx)
+        }
+    }
+
+    /// Draws a dashed blue selection outline around a selected annotation item.
+    public static func drawSelectionHighlight(for item: AnnotationItem, in ctx: CGContext) {
+        let box = boundingRect(of: item).insetBy(dx: -5, dy: -5)
+        ctx.saveGState()
+        let path = CGPath(roundedRect: box, cornerWidth: 4, cornerHeight: 4, transform: nil)
+        ctx.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.setLineDash(phase: 0, lengths: [5, 3])
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// Computes selection-local bounding box for an annotation item.
+    public static func boundingRect(of item: AnnotationItem) -> CGRect {
+        switch item.tool {
+        case .none:
+            return .zero
+        case .rectangle, .ellipse, .arrow, .line:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            return r.insetBy(dx: -max(4, item.lineWidth), dy: -max(4, item.lineWidth))
+        case .freehand, .highlighter, .mosaic, .blur:
+            if item.points.count >= 2 {
+                var minX = CGFloat.greatestFiniteMagnitude
+                var minY = CGFloat.greatestFiniteMagnitude
+                var maxX = -CGFloat.greatestFiniteMagnitude
+                var maxY = -CGFloat.greatestFiniteMagnitude
+                for p in item.points {
+                    minX = min(minX, p.x); minY = min(minY, p.y)
+                    maxX = max(maxX, p.x); maxY = max(maxY, p.y)
+                }
+                let pad = max(8, item.lineWidth * 2.5)
+                return CGRect(x: minX - pad, y: minY - pad, width: (maxX - minX) + pad * 2, height: (maxY - minY) + pad * 2)
+            } else {
+                return normalizedRect(from: item.startPoint, to: item.endPoint)
+            }
+        case .counter:
+            let size = max(24, item.lineWidth * 6.5)
+            return CGRect(x: item.startPoint.x - size / 2, y: item.startPoint.y - size / 2, width: size, height: size)
+        case .text:
+            let nsStr = item.text as NSString
+            let font = NSFont.systemFont(ofSize: item.fontSize, weight: .semibold)
+            let sz = nsStr.size(withAttributes: [.font: font])
+            if item.hasTextBackground {
+                return CGRect(x: item.startPoint.x - 8, y: item.startPoint.y - 4, width: sz.width + 16, height: sz.height + 8)
+            }
+            return CGRect(x: item.startPoint.x, y: item.startPoint.y, width: max(20, sz.width), height: max(18, sz.height))
+        }
+    }
+
+    /// Hit-tests whether a selection-local point hits the given annotation (for click-to-select & drag-to-move).
+    public static func hitTest(point: CGPoint, item: AnnotationItem, tolerance: CGFloat = 8.0) -> Bool {
+        switch item.tool {
+        case .none:
+            return false
+        case .counter, .text:
+            return boundingRect(of: item).insetBy(dx: -4, dy: -4).contains(point)
+        case .rectangle:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            let outer = r.insetBy(dx: -tolerance, dy: -tolerance)
+            let inner = r.insetBy(dx: tolerance, dy: tolerance)
+            if inner.width > 0 && inner.height > 0 {
+                return outer.contains(point) && !inner.contains(point)
+            }
+            return outer.contains(point)
+        case .ellipse:
+            let r = normalizedRect(from: item.startPoint, to: item.endPoint)
+            guard r.width > 1, r.height > 1 else { return false }
+            let cx = r.midX, cy = r.midY
+            let rx = r.width / 2, ry = r.height / 2
+            let dx = (point.x - cx) / max(1, rx)
+            let dy = (point.y - cy) / max(1, ry)
+            let d = hypot(dx, dy)
+            let band = tolerance / max(1, min(rx, ry))
+            return abs(d - 1.0) <= max(0.18, band)
+        case .arrow, .line:
+            return distanceFromPointToSegment(point, item.startPoint, item.endPoint) <= max(tolerance, item.lineWidth + 5)
+        case .freehand, .highlighter, .mosaic, .blur:
+            if item.points.count >= 2 {
+                let threshold = (item.tool == .freehand) ? max(tolerance, item.lineWidth + 5) : max(12, item.lineWidth * 2.5)
+                for i in 0..<(item.points.count - 1) {
+                    if distanceFromPointToSegment(point, item.points[i], item.points[i + 1]) <= threshold {
+                        return true
+                    }
+                }
+                return false
+            }
+            return normalizedRect(from: item.startPoint, to: item.endPoint).insetBy(dx: -4, dy: -4).contains(point)
         }
     }
 
@@ -224,19 +338,27 @@ public enum AnnotationRenderer {
             return nil
         }
 
-        // Draw base image filling the full pixel canvas
         ctx.draw(baseImage, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
         if !annotations.isEmpty {
             let scaleX = CGFloat(pixelWidth) / selectionSize.width
             let scaleY = CGFloat(pixelHeight) / selectionSize.height
             let hasMosaic = annotations.contains(where: { $0.tool == .mosaic })
+            let hasBlur = annotations.contains(where: { $0.tool == .blur })
             let pixelated = hasMosaic ? makePixelatedImage(from: baseImage, blockSize: 12 * max(scaleX, 1)) : nil
+            let blurred = hasBlur ? makeBlurredImage(from: baseImage, radius: 14 * max(scaleX, 1)) : nil
 
             ctx.saveGState()
             ctx.scaleBy(x: scaleX, y: scaleY)
             for item in annotations {
-                draw(item: item, in: ctx, selectionSize: selectionSize, baseImage: baseImage, mosaicImage: pixelated)
+                draw(
+                    item: item,
+                    in: ctx,
+                    selectionSize: selectionSize,
+                    baseImage: baseImage,
+                    mosaicImage: pixelated,
+                    blurredImage: blurred
+                )
             }
             ctx.restoreGState()
         }
@@ -244,7 +366,7 @@ public enum AnnotationRenderer {
         return ctx.makeImage()
     }
 
-    /// Generates a pixelated version of `image` using nearest-neighbor downscale + upscale (fast, pure CoreGraphics).
+    /// Generates a pixelated version of `image` using nearest-neighbor downscale + upscale.
     public static func makePixelatedImage(from image: CGImage, blockSize: CGFloat = 14) -> CGImage? {
         let w = image.width
         let h = image.height
@@ -273,6 +395,20 @@ public enum AnnotationRenderer {
         return bigCtx.makeImage()
     }
 
+    /// Generates a smooth Gaussian-blurred version of `image` using CoreImage (clamped edges to prevent edge bleed).
+    public static func makeBlurredImage(from image: CGImage, radius: CGFloat = 16) -> CGImage? {
+        let ciInput = CIImage(cgImage: image)
+        let extent = ciInput.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        let clamped = ciInput.clampedToExtent()
+        guard let blurFilter = CIFilter(name: "CIGaussianBlur") else { return nil }
+        blurFilter.setValue(clamped, forKey: kCIInputImageKey)
+        blurFilter.setValue(max(4, radius), forKey: kCIInputRadiusKey)
+        guard let output = blurFilter.outputImage?.cropped(to: extent) else { return nil }
+        return sharedCIContext.createCGImage(output, from: extent)
+    }
+
     public static func normalizedRect(from p1: CGPoint, to p2: CGPoint) -> CGRect {
         CGRect(
             x: min(p1.x, p2.x),
@@ -280,6 +416,16 @@ public enum AnnotationRenderer {
             width: abs(p2.x - p1.x),
             height: abs(p2.y - p1.y)
         )
+    }
+
+    private static func distanceFromPointToSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        if lenSq < 0.001 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        let proj = CGPoint(x: a.x + t * dx, y: a.y + t * dy)
+        return hypot(p.x - proj.x, p.y - proj.y)
     }
 
     private static func drawArrow(from start: CGPoint, to end: CGPoint, color: CGColor, lineWidth: CGFloat, in ctx: CGContext) {
@@ -322,11 +468,11 @@ public enum AnnotationRenderer {
         ctx.fillPath()
     }
 
-    private static func drawMosaic(
+    private static func drawMaskedOverlay(
         item: AnnotationItem,
         in ctx: CGContext,
         selectionSize: CGSize,
-        mosaicImage: CGImage?
+        overlayImage: CGImage?
     ) {
         let path = CGMutablePath()
         if item.points.count >= 2 {
@@ -334,7 +480,7 @@ public enum AnnotationRenderer {
             for pt in item.points.dropFirst() {
                 path.addLine(to: pt)
             }
-            let strokeWidth = max(item.lineWidth * 5.0, 18)
+            let strokeWidth = max(item.lineWidth * 5.0, 20)
             let stroked = path.copy(strokingWithWidth: strokeWidth, lineCap: .round, lineJoin: .round, miterLimit: 2)
             ctx.addPath(stroked)
             ctx.clip()
@@ -344,8 +490,8 @@ public enum AnnotationRenderer {
             ctx.clip(to: rect)
         }
 
-        if let mosaicImage = mosaicImage {
-            ctx.draw(mosaicImage, in: CGRect(origin: .zero, size: selectionSize))
+        if let overlayImage = overlayImage {
+            ctx.draw(overlayImage, in: CGRect(origin: .zero, size: selectionSize))
         } else {
             ctx.setFillColor(NSColor.gray.withAlphaComponent(0.75).cgColor)
             ctx.fill(CGRect(origin: .zero, size: selectionSize))
@@ -382,23 +528,49 @@ public enum AnnotationRenderer {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private static func drawText(_ text: String, at point: CGPoint, fontSize: CGFloat, color: RGBAColor, in ctx: CGContext) {
+    private static func drawText(_ text: String, at point: CGPoint, fontSize: CGFloat, color: RGBAColor, hasBackground: Bool, in ctx: CGContext) {
         let nsStr = text as NSString
         let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.shadowBlurRadius = 2.0
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color.nsColor,
-            .shadow: shadow
-        ]
+        if hasBackground {
+            let textSize = nsStr.size(withAttributes: [.font: font])
+            let padX: CGFloat = 8
+            let padY: CGFloat = 4
+            let pillRect = CGRect(
+                x: point.x - padX,
+                y: point.y - padY,
+                width: textSize.width + padX * 2,
+                height: textSize.height + padY * 2
+            )
+            let path = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            ctx.setFillColor(color.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
 
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        nsStr.draw(at: point, withAttributes: attrs)
-        NSGraphicsContext.restoreGraphicsState()
+            let fgColor: NSColor = (color == .white || color == .yellow) ? .black : .white
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: fgColor
+            ]
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            nsStr.draw(at: point, withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.shadowBlurRadius = 2.0
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color.nsColor,
+                .shadow: shadow
+            ]
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            nsStr.draw(at: point, withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 }

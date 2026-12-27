@@ -28,8 +28,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleHistoryChanged),
+            name: CaptureHistoryManager.historyDidChangeNotification,
+            object: nil
+        )
+
         let shortcutStr = AppSettingsStore.shared.combo(for: .capture)?.displayString ?? "⌥A"
-        FloatingHUDToast.show("LumiShot 已就绪（快捷键 \(shortcutStr)）", icon: "camera.viewfinder", duration: 2.2)
+        FloatingHUDToast.show("LumiShot v\(UpdateChecker.currentVersion) 已就绪（快捷键 \(shortcutStr)）", icon: "camera.viewfinder", duration: 2.2)
     }
 
     private func setupStatusBar() {
@@ -54,6 +61,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleShortcutsChanged() {
+        rebuildMenu()
+    }
+
+    @objc private func handleHistoryChanged() {
         rebuildMenu()
     }
 
@@ -113,9 +124,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         pinClipItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
         menu.addItem(pinClipItem)
 
+        let beautifyClipItem = NSMenuItem(title: "美化剪贴板图片...", action: #selector(beautifyFromClipboard), keyEquivalent: "")
+        beautifyClipItem.target = self
+        beautifyClipItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        menu.addItem(beautifyClipItem)
+
         let closePinsItem = NSMenuItem(title: "关闭所有贴图", action: #selector(closeAllPins), keyEquivalent: "")
         closePinsItem.target = self
         menu.addItem(closePinsItem)
+
+        menu.addItem(.separator())
+
+        // Recent Captures History Submenu
+        let historyEntries = CaptureHistoryManager.shared.entries
+        let historyMenuItem = NSMenuItem(title: "最近截图历史 (\(historyEntries.count))", action: nil, keyEquivalent: "")
+        historyMenuItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        let historySubmenu = NSMenu()
+        let openHistWindow = NSMenuItem(title: "打开截图历史管理窗口...", action: #selector(openHistoryWindow), keyEquivalent: "h")
+        openHistWindow.target = self
+        historySubmenu.addItem(openHistWindow)
+        if !historyEntries.isEmpty {
+            historySubmenu.addItem(.separator())
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm:ss"
+            for (idx, entry) in historyEntries.prefix(8).enumerated() {
+                let item = NSMenuItem(
+                    title: "\(df.string(from: entry.createdAt))  \(entry.sourceLabel) (\(entry.width)×\(entry.height))",
+                    action: #selector(copyHistoryEntry(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.tag = idx
+                item.image = CaptureHistoryManager.shared.loadThumbnail(for: entry, maxSide: 32)
+                historySubmenu.addItem(item)
+            }
+        }
+        historyMenuItem.submenu = historySubmenu
+        menu.addItem(historyMenuItem)
 
         menu.addItem(.separator())
 
@@ -127,6 +172,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let openSaveDirItem = NSMenuItem(title: "打开默认保存目录", action: #selector(openSaveDirectory), keyEquivalent: "")
         openSaveDirItem.target = self
         menu.addItem(openSaveDirItem)
+
+        let updateItem = NSMenuItem(title: "检查更新...", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        updateItem.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
+        menu.addItem(updateItem)
 
         menu.addItem(.separator())
 
@@ -188,6 +238,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         PinWindowManager.shared.pinFromClipboard()
     }
 
+    @objc public func beautifyFromClipboard() {
+        guard let (img, _) = ImageIOHelper.readImageFromPasteboard() else {
+            FloatingHUDToast.show("剪贴板中没有图片", icon: "exclamationmark.circle")
+            return
+        }
+        BeautifyWindowController.present(cgImage: img)
+    }
+
+    @objc public func openHistoryWindow() {
+        CaptureHistoryWindowController.shared.show()
+    }
+
+    @objc private func copyHistoryEntry(_ sender: NSMenuItem) {
+        let entries = CaptureHistoryManager.shared.entries
+        guard sender.tag >= 0 && sender.tag < entries.count else { return }
+        if let img = CaptureHistoryManager.shared.loadCGImage(for: entries[sender.tag]) {
+            ImageIOHelper.copyToPasteboard(cgImage: img)
+            FloatingHUDToast.show("已重新复制到剪贴板")
+        }
+    }
+
+    @objc public func checkForUpdates() {
+        UpdateChecker.shared.checkForUpdates(silentIfLatest: false)
+    }
+
     @objc public func closeAllPins() {
         PinWindowManager.shared.closeAll()
     }
@@ -222,15 +297,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 switch result {
                 case .copied(let img, let logicalSize):
                     ImageIOHelper.copyToPasteboard(cgImage: img, logicalSize: logicalSize)
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "区域截图")
                     FloatingHUDToast.show("已复制到剪贴板")
 
                 case .saved(let img, _):
                     if let url = ImageIOHelper.saveWithDialog(cgImage: img) {
+                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "已保存截图")
                         FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
                     }
 
                 case .pinned(let img, let globalFrame):
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "桌面贴图")
                     PinWindowManager.shared.pin(cgImage: img, at: globalFrame)
+
+                case .beautify(let img):
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "原图")
+                    BeautifyWindowController.present(cgImage: img)
 
                 case .ocr(let img):
                     FloatingHUDToast.show("正在识别文字...", icon: "text.viewfinder", duration: 1.5)

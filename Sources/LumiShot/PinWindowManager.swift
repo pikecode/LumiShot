@@ -115,6 +115,13 @@ public final class PinWindow: NSPanel {
         }
     }
 
+    @objc private func beautifyImage() {
+        let img = cgImage
+        Task { @MainActor in
+            BeautifyWindowController.present(cgImage: img)
+        }
+    }
+
     @objc private func performOCR() {
         let img = cgImage
         Task {
@@ -186,6 +193,10 @@ public final class PinWindow: NSPanel {
         menu.addItem(saveItem)
 
         menu.addItem(.separator())
+
+        let beautifyItem = NSMenuItem(title: "一键美化...", action: #selector(beautifyImage), keyEquivalent: "")
+        beautifyItem.target = self
+        menu.addItem(beautifyItem)
 
         let ocrItem = NSMenuItem(title: "OCR 文字识别", action: #selector(performOCR), keyEquivalent: "")
         ocrItem.target = self

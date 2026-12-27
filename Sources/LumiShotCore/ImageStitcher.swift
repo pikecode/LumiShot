@@ -10,6 +10,7 @@ public final class ImageStitcher {
         public let totalHeight: Int
         public let frameCount: Int
         public let wasDuplicate: Bool
+        public let matchFailed: Bool
         public let matchConfidence: Double
     }
 
@@ -58,11 +59,11 @@ public final class ImageStitcher {
         let width = image.width
         let height = image.height
         guard width >= 16, height >= 24 else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
 
         guard let rgba = extractRGBA(from: image) else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
         let gray = makeGrayscale(fromRGBA: rgba, width: width, height: height)
 
@@ -77,11 +78,11 @@ public final class ImageStitcher {
             detectedFooterHeight = 0
             stickyFooterRGBA = nil
             acceptedFrameCount = 1
-            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: 1.0)
         }
 
         guard let prevGray = lastFrameGray else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
 
         // Ignore left/right 6% margins to avoid scrollbars and subtle window border noise
@@ -98,7 +99,7 @@ public final class ImageStitcher {
         let bodyStart = stickyTop
         let bodyEnd = minH - stickyBottom
         if bodyEnd - bodyStart < 16 {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
         }
 
         let fullDiff = meanAbsDiff(
@@ -108,7 +109,7 @@ public final class ImageStitcher {
             xStart: xStart, xEnd: xEnd
         )
         if fullDiff < 1.8 {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 1.0)
         }
 
         // 2. Find vertical downward scroll offset `deltaY` such that:
@@ -124,12 +125,12 @@ public final class ImageStitcher {
         )
 
         guard let shift = searchResult, shift.deltaY > 0 else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchConfidence: 0)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: true, matchConfidence: 0)
         }
 
         let deltaY = shift.deltaY
         guard canvasHeight + deltaY <= maxTotalHeight else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchConfidence: shift.confidence)
+            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: shift.confidence)
         }
 
         // 3. Stitch newly revealed rows into canvas
@@ -181,6 +182,7 @@ public final class ImageStitcher {
             totalHeight: canvasHeight,
             frameCount: acceptedFrameCount,
             wasDuplicate: false,
+            matchFailed: false,
             matchConfidence: shift.confidence
         )
     }
@@ -210,6 +212,24 @@ public final class ImageStitcher {
 
     public var currentSize: CGSize {
         CGSize(width: canvasWidth, height: canvasHeight)
+    }
+
+    /// Creates a fast downscaled preview thumbnail of the stitched image for the live sidebar.
+    public func makePreviewThumbnail(maxWidth: Int = 260) -> CGImage? {
+        guard let full = makeStitchedImage() else { return nil }
+        guard full.width > maxWidth else { return full }
+        let ratio = CGFloat(maxWidth) / CGFloat(full.width)
+        let targetW = max(16, maxWidth)
+        let targetH = max(16, Int((CGFloat(full.height) * ratio).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: targetW, height: targetH,
+            bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return full }
+        ctx.interpolationQuality = .medium
+        ctx.draw(full, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
     }
 
     // MARK: - Private Helpers

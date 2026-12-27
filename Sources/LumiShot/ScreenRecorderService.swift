@@ -21,11 +21,13 @@ public final class ScreenRecorderController: NSObject {
     private var stream: SCStream?
     private var outputHandler: RecordingStreamOutput?
     private var borderWindow: RegionBorderWindow?
+    private var countdownPanel: RecordingCountdownPanel?
     private var hudPanel: NSPanel?
     private var timerLabel: NSTextField?
     private var pauseButton: NSButton?
     private var durationTimer: Timer?
 
+    private var isStarting = false
     private var isPaused = false
     private var elapsedSeconds: TimeInterval = 0
     private var lastTickDate: Date?
@@ -48,9 +50,10 @@ public final class ScreenRecorderController: NSObject {
     }
 
     private func startRecording(regionAppKitRect: CGRect, isFullscreen: Bool = false) {
-        guard !isRecording else { return }
+        guard !isRecording, !isStarting else { return }
         guard PermissionManager.ensureScreenRecordingPermissionWithAlert() else { return }
 
+        isStarting = true
         let settings = AppSettingsStore.shared
         currentFormat = settings.videoFormat
         let ext = currentFormat.rawValue
@@ -58,23 +61,48 @@ public final class ScreenRecorderController: NSObject {
         try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         currentOutputURL = outURL
 
-        // If mic requested, request permission gracefully
-        if settings.recordMicrophone && currentFormat == .mp4 {
-            PermissionManager.requestMicrophonePermission { [weak self] granted in
-                self?.beginStreamSetup(
+        let proceedToCapture: () -> Void = { [weak self] in
+            guard let self else { return }
+            if settings.recordMicrophone && self.currentFormat == .mp4 {
+                PermissionManager.requestMicrophonePermission { [weak self] granted in
+                    self?.beginStreamSetup(
+                        regionAppKitRect: regionAppKitRect,
+                        isFullscreen: isFullscreen,
+                        outputURL: outURL,
+                        enableMic: granted
+                    )
+                }
+            } else {
+                self.beginStreamSetup(
                     regionAppKitRect: regionAppKitRect,
                     isFullscreen: isFullscreen,
                     outputURL: outURL,
-                    enableMic: granted
+                    enableMic: false
                 )
             }
+        }
+
+        if settings.recordingCountdown {
+            if !isFullscreen {
+                let border = RegionBorderWindow(targetAppKitRect: regionAppKitRect, borderColor: .systemRed)
+                border.orderFrontRegardless()
+                borderWindow = border
+            }
+            let countdown = RecordingCountdownPanel(centerIn: regionAppKitRect)
+            countdownPanel = countdown
+            countdown.runCountdown(from: 3) { [weak self] completed in
+                guard let self else { return }
+                self.countdownPanel = nil
+                if completed {
+                    proceedToCapture()
+                } else {
+                    self.isStarting = false
+                    self.cleanupUI()
+                    FloatingHUDToast.show("已取消录屏", icon: "xmark.circle")
+                }
+            }
         } else {
-            beginStreamSetup(
-                regionAppKitRect: regionAppKitRect,
-                isFullscreen: isFullscreen,
-                outputURL: outURL,
-                enableMic: false
-            )
+            proceedToCapture()
         }
     }
 
@@ -94,7 +122,7 @@ public final class ScreenRecorderController: NSObject {
         let scale = screen.backingScaleFactor
 
         // Show border & HUD before building SCContentFilter so we can cleanly exclude our own windows
-        if !isFullscreen {
+        if !isFullscreen && borderWindow == nil {
             let border = RegionBorderWindow(targetAppKitRect: regionAppKitRect, borderColor: .systemRed)
             border.orderFrontRegardless()
             borderWindow = border
@@ -183,6 +211,7 @@ public final class ScreenRecorderController: NSObject {
                 await MainActor.run {
                     self.stream = scStream
                     self.outputHandler = handler
+                    self.isStarting = false
                     self.isRecording = true
                     self.isPaused = false
                     self.elapsedSeconds = 0
@@ -192,6 +221,7 @@ public final class ScreenRecorderController: NSObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.isStarting = false
                     self.cleanupUI()
                     let alert = NSAlert()
                     alert.messageText = "启动录屏失败"
@@ -375,8 +405,7 @@ public final class ScreenRecorderController: NSObject {
                         if let u = outURL { try? FileManager.default.removeItem(at: u) }
                         FloatingHUDToast.show("已取消录屏", icon: "xmark.circle")
                     } else if let url = savedURL {
-                        FloatingHUDToast.show("录屏已保存：\(url.lastPathComponent)", icon: "checkmark.circle.fill", duration: 2.5)
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        RecordingResultFloatingPanel.present(fileURL: url)
                     } else {
                         FloatingHUDToast.show("录屏保存失败", icon: "exclamationmark.triangle")
                     }
@@ -386,12 +415,359 @@ public final class ScreenRecorderController: NSObject {
     }
 
     private func cleanupUI() {
+        countdownPanel?.cancel()
+        countdownPanel = nil
         borderWindow?.orderOut(nil)
         borderWindow = nil
         hudPanel?.orderOut(nil)
         hudPanel = nil
         timerLabel = nil
         pauseButton = nil
+    }
+}
+
+/// 3-2-1 circular glass countdown overlay shown before recording begins.
+@MainActor
+private final class RecordingCountdownPanel: NSPanel {
+    private let numberLabel = NSTextField(labelWithString: "3")
+    private var timer: Timer?
+    private var completion: ((Bool) -> Void)?
+    private var remaining = 3
+
+    init(centerIn rect: CGRect) {
+        let size: CGFloat = 136
+        let frame = NSRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size)
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .screenSaver
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = size / 2
+        bg.layer?.borderWidth = 2.0
+        bg.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.75).cgColor
+
+        numberLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .bold)
+        numberLabel.textColor = .white
+        numberLabel.alignment = .center
+        numberLabel.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(numberLabel)
+
+        let cancelBtn = ActionButton()
+        cancelBtn.title = "点击取消"
+        cancelBtn.isBordered = false
+        cancelBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        cancelBtn.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+        cancelBtn.onClick = { [weak self] in
+            self?.finish(completed: false)
+        }
+        bg.addSubview(cancelBtn)
+
+        NSLayoutConstraint.activate([
+            numberLabel.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
+            numberLabel.centerYAnchor.constraint(equalTo: bg.centerYAnchor, constant: -8),
+            cancelBtn.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
+            cancelBtn.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -14)
+        ])
+
+        self.contentView = bg
+    }
+
+    func runCountdown(from seconds: Int, completion: @escaping (Bool) -> Void) {
+        self.remaining = seconds
+        self.completion = completion
+        self.numberLabel.stringValue = "\(seconds)"
+        self.orderFrontRegardless()
+        if AppSettingsStore.shared.playCaptureSound {
+            NSSound(named: NSSound.Name("Tink"))?.play()
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.remaining -= 1
+                if self.remaining <= 0 {
+                    self.finish(completed: true)
+                } else {
+                    self.numberLabel.stringValue = "\(self.remaining)"
+                    if AppSettingsStore.shared.playCaptureSound {
+                        NSSound(named: NSSound.Name("Tink"))?.play()
+                    }
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        orderOut(nil)
+    }
+
+    private func finish(completed: Bool) {
+        timer?.invalidate()
+        timer = nil
+        orderOut(nil)
+        let cb = completion
+        completion = nil
+        cb?(completed)
+    }
+}
+
+/// Bottom-right draggable floating preview card shown after screen recording finishes.
+/// Drag directly from the thumbnail into WeChat / Feishu / Notion / Finder!
+@MainActor
+private final class RecordingResultFloatingPanel: NSPanel {
+    private static var activePanel: RecordingResultFloatingPanel?
+
+    private let fileURL: URL
+    private var dismissTimer: Timer?
+    private var isMouseHovering = false
+
+    static func present(fileURL: URL) {
+        activePanel?.closeNow()
+        let panel = RecordingResultFloatingPanel(fileURL: fileURL)
+        activePanel = panel
+        panel.showAnimated()
+    }
+
+    private init(fileURL: URL) {
+        self.fileURL = fileURL
+        let w: CGFloat = 292
+        let h: CGFloat = 198
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = NSRect(x: sf.maxX - w - 18, y: sf.minY + 18, width: w, height: h)
+
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .floating
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        buildUI()
+    }
+
+    private func buildUI() {
+        let bg = HoverTrackingEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 12
+        bg.layer?.borderWidth = 0.8
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        bg.onHoverChanged = { [weak self] hovering in
+            self?.isMouseHovering = hovering
+            if hovering {
+                self?.dismissTimer?.invalidate()
+            } else {
+                self?.scheduleDismiss(after: 6.0)
+            }
+        }
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: bg.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
+        ])
+
+        // Draggable thumbnail preview
+        let thumb = generateThumbnail(for: fileURL)
+        let dragView = DraggableFileThumbView(fileURL: fileURL, image: thumb)
+        dragView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dragView.heightAnchor.constraint(equalToConstant: 112),
+            dragView.widthAnchor.constraint(equalToConstant: 272)
+        ])
+        stack.addArrangedSubview(dragView)
+
+        // File info
+        let fileSizeMB = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024 * 1024)
+        let infoLabel = NSTextField(labelWithString: "\(fileURL.lastPathComponent)  (\(String(format: "%.1f", max(0.1, fileSizeMB))) MB)")
+        infoLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        infoLabel.textColor = .white
+        infoLabel.lineBreakMode = .byTruncatingMiddle
+        stack.addArrangedSubview(infoLabel)
+
+        // Action row
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 6
+
+        let dragTip = NSTextField(labelWithString: "按住缩略图可拖走")
+        dragTip.font = NSFont.systemFont(ofSize: 10.5)
+        dragTip.textColor = NSColor.white.withAlphaComponent(0.65)
+        row.addArrangedSubview(dragTip)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+
+        let playBtn = makeMiniBtn("播放") { [weak self] in
+            if let u = self?.fileURL { NSWorkspace.shared.open(u) }
+        }
+        row.addArrangedSubview(playBtn)
+
+        let finderBtn = makeMiniBtn("Finder") { [weak self] in
+            if let u = self?.fileURL { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+        }
+        row.addArrangedSubview(finderBtn)
+
+        let closeBtn = makeMiniBtn("✕") { [weak self] in
+            self?.closeNow()
+        }
+        row.addArrangedSubview(closeBtn)
+
+        stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalToConstant: 272).isActive = true
+
+        contentView = bg
+    }
+
+    private func makeMiniBtn(_ title: String, action: @escaping () -> Void) -> NSButton {
+        let b = ActionButton()
+        b.title = title
+        b.isBordered = false
+        b.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        b.contentTintColor = .white
+        b.wantsLayer = true
+        b.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        b.layer?.cornerRadius = 5
+        b.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            b.heightAnchor.constraint(equalToConstant: 22),
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant: title == "✕" ? 24 : 44)
+        ])
+        b.onClick = action
+        return b
+    }
+
+    private func generateThumbnail(for url: URL) -> NSImage {
+        if url.pathExtension.lowercased() == "gif", let img = NSImage(contentsOf: url) {
+            return img
+        }
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 540, height: 320)
+        if let cg = try? gen.copyCGImage(at: CMTime(seconds: 0.1, preferredTimescale: 600), actualTime: nil) {
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    private func showAnimated() {
+        alphaValue = 0
+        orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            self.animator().alphaValue = 1
+        }
+        scheduleDismiss(after: 12.0)
+    }
+
+    private func scheduleDismiss(after seconds: TimeInterval) {
+        dismissTimer?.invalidate()
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isMouseHovering else { return }
+                self.closeNow()
+            }
+        }
+    }
+
+    private func closeNow() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        orderOut(nil)
+        if Self.activePanel === self {
+            Self.activePanel = nil
+        }
+    }
+}
+
+private final class HoverTrackingEffectView: NSVisualEffectView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = trackingArea { removeTrackingArea(t) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHoverChanged?(true) }
+    override func mouseExited(with event: NSEvent) { onHoverChanged?(false) }
+}
+
+private final class DraggableFileThumbView: NSView, NSDraggingSource {
+    private let fileURL: URL
+    private let image: NSImage
+
+    init(fileURL: URL, image: NSImage) {
+        self.fileURL = fileURL
+        self.image = image
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let aspectImg = image.size.width / max(1, image.size.height)
+        let aspectBox = bounds.width / max(1, bounds.height)
+        var drawRect = bounds
+        if aspectImg > aspectBox {
+            let h = bounds.width / aspectImg
+            drawRect = NSRect(x: 0, y: (bounds.height - h) / 2, width: bounds.width, height: h)
+        } else {
+            let w = bounds.height * aspectImg
+            drawRect = NSRect(x: (bounds.width - w) / 2, y: 0, width: w, height: bounds.height)
+        }
+        image.draw(in: drawRect)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
+        item.setDraggingFrame(bounds, contents: image)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
     }
 }
 
