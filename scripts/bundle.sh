@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="LumiShot"
 APP_VERSION="1.0.0"
-BUNDLE_ID="com.peakcary.LumiShot"
+BUNDLE_ID="com.pikecode.LumiShot"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
