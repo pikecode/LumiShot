@@ -67,6 +67,20 @@ public final class ScreenCaptureService {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
+        // Collect only transient HUD/overlay window IDs of our own app (never exclude Settings/History/Pin/Preview windows!)
+        let transientOwnWindowIDs: Set<CGWindowID> = await MainActor.run {
+            var ids = Set<CGWindowID>()
+            for win in NSApp.windows where win.windowNumber > 0 {
+                let isTransientHUD = (win is CaptureOverlayWindow)
+                    || (win is RegionBorderWindow)
+                    || (win.ignoresMouseEvents && win.level.rawValue >= NSWindow.Level.statusBar.rawValue)
+                if isTransientHUD {
+                    ids.insert(CGWindowID(win.windowNumber))
+                }
+            }
+            return ids
+        }
+
         // Build visible window list (front-to-back order preserved by SCShareableContent / CGWindowList)
         var detectedWindows: [DetectedWindowInfo] = []
         let scWindowByID = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
@@ -75,10 +89,9 @@ public final class ScreenCaptureService {
         if let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for info in rawList {
                 guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
+                      !transientOwnWindowIDs.contains(wid),
                       let layer = info[kCGWindowLayer as String] as? Int,
                       layer == 0,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                      pid != ownPID,
                       let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                       let cgBounds = CGRect(dictionaryRepresentation: boundsDict),
                       cgBounds.width >= 30, cgBounds.height >= 30
@@ -107,8 +120,8 @@ public final class ScreenCaptureService {
         for meta in displayMetas {
             guard let scDisplay = content.displays.first(where: { $0.displayID == meta.displayID }) else { continue }
 
-            // Exclude our own overlay/HUD windows from capture
-            let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            // Exclude only transient HUD/overlay windows so user-visible Settings/Pin/History windows stay visible & capturable
+            let excluded = content.windows.filter { transientOwnWindowIDs.contains($0.windowID) }
             let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
 
             let config = SCStreamConfiguration()
