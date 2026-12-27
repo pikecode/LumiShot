@@ -928,21 +928,18 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
 
         guard let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
 
-        switch type {
-        case .screen:
+        if type == .screen {
             if let vIn = videoInput, vIn.isReadyForMoreMediaData {
                 vIn.append(retimed)
             }
-        case .audio:
+        } else if type == .audio {
             if let aIn = audioInput, aIn.isReadyForMoreMediaData {
                 aIn.append(retimed)
             }
-        case .microphone:
+        } else if #available(macOS 15.0, *), type == .microphone {
             if let mIn = micInput, mIn.isReadyForMoreMediaData {
                 mIn.append(retimed)
             }
-        @unknown default:
-            break
         }
     }
 

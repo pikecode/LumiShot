@@ -134,11 +134,21 @@ LumiShot 安装说明
 4. 首次截图/录屏时，请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 LumiShot。
 TXT
 
-  hdiutil create \
-    -volname "$APP_NAME $APP_VERSION" \
-    -srcfolder "$DMG_STAGE" \
-    -ov -format UDZO \
-    "$DMG_PATH"
+  for attempt in 1 2 3; do
+    if hdiutil create \
+      -volname "$APP_NAME $APP_VERSION" \
+      -srcfolder "$DMG_STAGE" \
+      -ov -format UDZO \
+      "$DMG_PATH"; then
+      break
+    fi
+    echo "hdiutil attempt $attempt failed, retrying in 3s..."
+    sleep 3
+    if [[ "$attempt" == "3" ]]; then
+      echo "Error: hdiutil failed after 3 attempts" >&2
+      exit 1
+    fi
+  done
   rm -rf "$DMG_STAGE"
   echo "==> DMG ready: $DMG_PATH"
 fi
