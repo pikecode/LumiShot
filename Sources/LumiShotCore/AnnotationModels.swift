@@ -274,7 +274,7 @@ public enum AnnotationRenderer {
                 (.bottomLeft, CGPoint(x: r.minX, y: r.minY)),
                 (.bottomRight, CGPoint(x: r.maxX, y: r.minY))
             ]
-        case .mosaic, .blur where item.isRectangularMask:
+        case .mosaic where item.isRectangularMask, .blur where item.isRectangularMask:
             let r = normalizedRect(from: item.startPoint, to: item.endPoint)
             return [
                 (.topLeft, CGPoint(x: r.minX, y: r.maxY)),
