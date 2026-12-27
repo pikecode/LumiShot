@@ -107,8 +107,22 @@ cat > "$CONTENTS/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  # Prefer Developer ID -> local LumiShot cert -> Apple Development -> ad-hoc fallback
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application|LumiShot Local Dev|Apple Development/ {print $2; exit}' || true)"
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "==> Code signing with identity: $SIGN_IDENTITY"
+  codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE" 2>/dev/null \
+    || codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "==> Ad-hoc code signing (no local signing certificate found)..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+echo "==> Designated requirement:"
+codesign -dr - "$APP_BUNDLE" 2>&1 || true
 echo "==> Binary architectures:"
 lipo -info "$MACOS_DIR/$APP_NAME"
 

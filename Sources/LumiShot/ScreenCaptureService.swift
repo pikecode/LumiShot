@@ -65,7 +65,6 @@ public final class ScreenCaptureService {
     /// Captures all connected displays and collects visible application windows using ScreenCaptureKit.
     public func captureAllDisplaysAndWindows() async throws -> (snapshots: [DisplaySnapshot], windows: [DetectedWindowInfo]) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let ownPID = ProcessInfo.processInfo.processIdentifier
 
         // Collect only transient HUD/overlay window IDs of our own app (never exclude Settings/History/Pin/Preview windows!)
         let transientOwnWindowIDs: Set<CGWindowID> = await MainActor.run {
