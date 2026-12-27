@@ -1,0 +1,548 @@
+import Foundation
+import AppKit
+import LumiShotCore
+
+/// Reusable click-through dashed border window drawn around an active capture/recording region.
+public final class RegionBorderWindow: NSPanel {
+    public init(targetAppKitRect: CGRect, borderColor: NSColor) {
+        let padding: CGFloat = 4
+        let frame = targetAppKitRect.insetBy(dx: -padding, dy: -padding)
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .statusBar
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.ignoresMouseEvents = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.contentView = DashedBorderView(frame: CGRect(origin: .zero, size: frame.size), borderColor: borderColor, inset: 2)
+    }
+}
+
+private final class DashedBorderView: NSView {
+    private let borderColor: NSColor
+    private let inset: CGFloat
+
+    init(frame: NSRect, borderColor: NSColor, inset: CGFloat) {
+        self.borderColor = borderColor
+        self.inset = inset
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        ctx.setStrokeColor(borderColor.cgColor)
+        ctx.setLineWidth(2.5)
+        ctx.setLineDash(phase: 0, lengths: [8, 5])
+        ctx.stroke(rect)
+    }
+}
+
+/// Manages an interactive vertical scrolling capture session (supports manual scrolling & optional auto-scroll).
+@MainActor
+public final class ScrollingCaptureController {
+    public static let shared = ScrollingCaptureController()
+
+    private var targetRect: CGRect = .zero
+    private let stitcher = ImageStitcher()
+    private var borderWindow: RegionBorderWindow?
+    private var hudPanel: NSPanel?
+    private var statusLabel: NSTextField?
+    private var autoScrollButton: NSButton?
+    private var pauseButton: NSButton?
+
+    private var captureTimer: Timer?
+    private var autoScrollTimer: Timer?
+    private var isCapturingFrame = false
+    private var isPaused = false
+    private var isAutoScrolling = false
+    private var consecutiveDuplicateCount = 0
+    private var isActive = false
+
+    private init() {}
+
+    public func start(region appKitRect: CGRect) {
+        guard !isActive else { return }
+        isActive = true
+        targetRect = appKitRect
+        stitcher.reset()
+        isPaused = false
+        isAutoScrolling = false
+        consecutiveDuplicateCount = 0
+
+        // Show border around region
+        let border = RegionBorderWindow(targetAppKitRect: appKitRect, borderColor: .systemGreen)
+        border.orderFrontRegardless()
+        borderWindow = border
+
+        // Show floating control HUD
+        buildAndShowHUD(near: appKitRect)
+
+        // Capture initial frame immediately, then poll every 160ms
+        captureNextFrame()
+        captureTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.captureNextFrame()
+            }
+        }
+    }
+
+    private func buildAndShowHUD(near rect: CGRect) {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 470, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 12
+        bg.layer?.borderWidth = 0.8
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        dot.layer?.cornerRadius = 4.5
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 9),
+            dot.heightAnchor.constraint(equalToConstant: 9)
+        ])
+        stack.addArrangedSubview(dot)
+
+        let label = NSTextField(labelWithString: "请匀速向下滚动页面...")
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .white
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel = label
+        stack.addArrangedSubview(label)
+
+        let autoBtn = makePillButton(title: "自动滚动", tint: .systemBlue) { [weak self] in
+            self?.toggleAutoScroll()
+        }
+        autoScrollButton = autoBtn
+        stack.addArrangedSubview(autoBtn)
+
+        let pBtn = makePillButton(title: "暂停", tint: .systemOrange) { [weak self] in
+            self?.togglePause()
+        }
+        pauseButton = pBtn
+        stack.addArrangedSubview(pBtn)
+
+        let finishBtn = makePillButton(title: "完成", tint: .systemGreen) { [weak self] in
+            self?.finishCapture()
+        }
+        stack.addArrangedSubview(finishBtn)
+
+        let cancelBtn = makePillButton(title: "取消", tint: .systemRed) { [weak self] in
+            self?.cancelCapture()
+        }
+        stack.addArrangedSubview(cancelBtn)
+
+        bg.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: bg.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
+        ])
+
+        bg.layoutSubtreeIfNeeded()
+        let size = bg.fittingSize
+
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) ?? NSScreen.main
+        let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var hx = rect.midX - size.width / 2
+        hx = min(max(sf.minX + 12, hx), sf.maxX - size.width - 12)
+        var hy = rect.minY - size.height - 14
+        if hy < sf.minY + 10 {
+            hy = min(rect.maxY + 14, sf.maxY - size.height - 12)
+        }
+
+        panel.setFrame(NSRect(x: hx, y: hy, width: size.width, height: size.height), display: true)
+        panel.contentView = bg
+        panel.orderFrontRegardless()
+        hudPanel = panel
+    }
+
+    private func makePillButton(title: String, tint: NSColor, action: @escaping () -> Void) -> NSButton {
+        let btn = ActionButton()
+        btn.title = title
+        btn.isBordered = false
+        btn.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        btn.contentTintColor = .white
+        btn.wantsLayer = true
+        btn.layer?.backgroundColor = tint.withAlphaComponent(0.85).cgColor
+        btn.layer?.cornerRadius = 6
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.heightAnchor.constraint(equalToConstant: 26),
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 54)
+        ])
+        btn.onClick = action
+        return btn
+    }
+
+    private func captureNextFrame() {
+        guard isActive, !isPaused, !isCapturingFrame else { return }
+        isCapturingFrame = true
+        let rect = targetRect
+
+        Task { [weak self, stitcher] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isCapturingFrame = false
+                }
+            }
+            guard let cgImg = try? await ScreenCaptureService.shared.captureRegion(appKitRect: rect) else { return }
+
+            // Perform stitching off main actor to keep scrolling buttery smooth
+            let update = await Task.detached(priority: .userInitiated) {
+                stitcher.appendFrame(cgImg)
+            }.value
+
+            await MainActor.run { [weak self] in
+                guard let self, self.isActive else { return }
+                if update.wasDuplicate {
+                    self.consecutiveDuplicateCount += 1
+                    if self.isAutoScrolling && self.consecutiveDuplicateCount >= 8 {
+                        // Reached bottom during auto-scroll
+                        self.stopAutoScroll()
+                        self.statusLabel?.stringValue = "已到达底部 · 高度 \(update.totalHeight)px（点击完成）"
+                    }
+                } else {
+                    self.consecutiveDuplicateCount = 0
+                    self.statusLabel?.stringValue = "已拼接 \(update.frameCount) 帧 · 高度 \(update.totalHeight)px"
+                }
+            }
+        }
+    }
+
+    private func togglePause() {
+        isPaused.toggle()
+        if isPaused {
+            stopAutoScroll()
+            pauseButton?.title = "继续"
+            statusLabel?.stringValue = "已暂停 · 高度 \(Int(stitcher.currentSize.height))px"
+        } else {
+            pauseButton?.title = "暂停"
+            statusLabel?.stringValue = "继续向下滚动页面..."
+        }
+    }
+
+    private func toggleAutoScroll() {
+        if isAutoScrolling {
+            stopAutoScroll()
+            return
+        }
+        guard PermissionManager.hasAccessibilityPermission else {
+            let alert = NSAlert()
+            alert.messageText = "自动滚动需要“辅助功能”权限"
+            alert.informativeText = "手动滚动页面无需此权限，可直接用触控板或鼠标滚轮向下滚动。\n\n如需一键自动滚动，请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "改为手动滚动")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                PermissionManager.requestAccessibilityPermission()
+                PermissionManager.openAccessibilitySettings()
+            }
+            return
+        }
+
+        isPaused = false
+        pauseButton?.title = "暂停"
+        isAutoScrolling = true
+        consecutiveDuplicateCount = 0
+        autoScrollButton?.title = "停止自动"
+        autoScrollButton?.layer?.backgroundColor = NSColor.systemPurple.cgColor
+
+        // Move pointer to center of region so scroll events target the scrollable view
+        let cgRect = ScreenCoordinateConverter.appKitToCG(targetRect)
+        let centerCG = CGPoint(x: cgRect.midX, y: cgRect.midY)
+        CGWarpMouseCursorPosition(centerCG)
+
+        autoScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAutoScrolling, !self.isPaused else { return }
+                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -140, wheel2: 0, wheel3: 0) {
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+        }
+    }
+
+    private func stopAutoScroll() {
+        isAutoScrolling = false
+        autoScrollTimer?.invalidate()
+        autoScrollTimer = nil
+        autoScrollButton?.title = "自动滚动"
+        autoScrollButton?.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.85).cgColor
+    }
+
+    private func finishCapture() {
+        let finalImage = stitcher.makeStitchedImage()
+        cleanup()
+        guard let img = finalImage else {
+            FloatingHUDToast.show("未捕获到长截图内容", icon: "exclamationmark.circle")
+            return
+        }
+        LongImagePreviewController.present(cgImage: img)
+    }
+
+    public func cancelCapture() {
+        cleanup()
+    }
+
+    private func cleanup() {
+        stopAutoScroll()
+        captureTimer?.invalidate()
+        captureTimer = nil
+        borderWindow?.orderOut(nil)
+        borderWindow = nil
+        hudPanel?.orderOut(nil)
+        hudPanel = nil
+        statusLabel = nil
+        autoScrollButton = nil
+        pauseButton = nil
+        isActive = false
+        isCapturingFrame = false
+    }
+}
+
+/// Pure AppKit interactive preview window for completed scrolling screenshots.
+@MainActor
+private final class LongImagePreviewController: NSWindowController {
+    private static var openControllers: [LongImagePreviewController] = []
+
+    private let cgImage: CGImage
+    private let scrollView = NSScrollView()
+    private let imageView = NSImageView()
+    private let fitCheckbox = NSButton(checkboxWithTitle: "适应窗口宽度", target: nil, action: nil)
+
+    static func present(cgImage: CGImage) {
+        let controller = LongImagePreviewController(cgImage: cgImage)
+        openControllers.append(controller)
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: controller.window,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                openControllers.removeAll(where: { $0 === controller })
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private init(cgImage: CGImage) {
+        self.cgImage = cgImage
+        let screenH = NSScreen.main?.visibleFrame.height ?? 850
+        let winH = min(screenH * 0.85, 780)
+        let winW: CGFloat = min(max(560, CGFloat(cgImage.width) / 2.0 + 48), 960)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "长截图预览 (\(cgImage.width) × \(cgImage.height)px)"
+        window.minSize = NSSize(width: 480, height: 340)
+        window.center()
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+
+        buildUI()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func buildUI() {
+        guard let contentView = window?.contentView else { return }
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.spacing = 0
+        root.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            root.topAnchor.constraint(equalTo: contentView.topAnchor),
+            root.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+        ])
+
+        // Top toolbar
+        let topBar = NSStackView()
+        topBar.orientation = .horizontal
+        topBar.spacing = 10
+        topBar.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+
+        let dimLabel = NSTextField(labelWithString: "\(cgImage.width) × \(cgImage.height) px")
+        dimLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        dimLabel.textColor = .secondaryLabelColor
+        topBar.addArrangedSubview(dimLabel)
+
+        fitCheckbox.state = .on
+        fitCheckbox.controlSize = .small
+        fitCheckbox.target = self
+        fitCheckbox.action = #selector(toggleFit)
+        topBar.addArrangedSubview(fitCheckbox)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        topBar.addArrangedSubview(spacer)
+
+        let ocrBtn = NSButton(title: "OCR 文字", target: self, action: #selector(runOCR))
+        ocrBtn.bezelStyle = .rounded
+        ocrBtn.controlSize = .small
+        topBar.addArrangedSubview(ocrBtn)
+
+        let pinBtn = NSButton(title: "贴图", target: self, action: #selector(pinImage))
+        pinBtn.bezelStyle = .rounded
+        pinBtn.controlSize = .small
+        topBar.addArrangedSubview(pinBtn)
+
+        let saveBtn = NSButton(title: "保存", target: self, action: #selector(saveImage))
+        saveBtn.bezelStyle = .rounded
+        saveBtn.controlSize = .small
+        topBar.addArrangedSubview(saveBtn)
+
+        let copyBtn = NSButton(title: "复制", target: self, action: #selector(copyImage))
+        copyBtn.bezelStyle = .rounded
+        copyBtn.controlSize = .small
+        copyBtn.keyEquivalent = "\r"
+        topBar.addArrangedSubview(copyBtn)
+
+        root.addArrangedSubview(topBar)
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        root.addArrangedSubview(divider)
+
+        // Scrollable image preview
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.backgroundColor = .underPageBackgroundColor
+        scrollView.drawsBackground = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        imageView.image = nsImg
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        scrollView.documentView = imageView
+        root.addArrangedSubview(scrollView)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidResize),
+            name: NSWindow.didResizeNotification,
+            object: window
+        )
+
+        updateImageLayout()
+    }
+
+    @objc private func windowDidResize() {
+        if fitCheckbox.state == .on {
+            updateImageLayout()
+        }
+    }
+
+    @objc private func toggleFit() {
+        updateImageLayout()
+    }
+
+    private func updateImageLayout() {
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        guard imgW > 0, imgH > 0 else { return }
+
+        if fitCheckbox.state == .on {
+            let availW = max(200, (window?.contentView?.bounds.width ?? 600) - 24)
+            let displayW = min(availW, imgW)
+            let displayH = displayW * (imgH / imgW)
+            imageView.frame = NSRect(x: 0, y: 0, width: displayW, height: displayH)
+        } else {
+            let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+            imageView.frame = NSRect(x: 0, y: 0, width: imgW / scale, height: imgH / scale)
+        }
+        // Scroll to top of long image
+        if let doc = scrollView.documentView {
+            doc.scroll(NSPoint(x: 0, y: max(0, doc.bounds.height - scrollView.contentView.bounds.height)))
+        }
+    }
+
+    @objc private func runOCR() {
+        let img = cgImage
+        Task {
+            do {
+                let text = try await OCRService.recognizeText(in: img)
+                await MainActor.run {
+                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        FloatingHUDToast.show("未识别到文字", icon: "exclamationmark.circle")
+                    } else {
+                        TextResultWindowController.present(title: "长截图 OCR 识别结果", text: text, previewImage: img)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    FloatingHUDToast.show("OCR 识别失败", icon: "xmark.circle")
+                }
+            }
+        }
+    }
+
+    @objc private func pinImage() {
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let naturalW = CGFloat(cgImage.width) / scale
+        let naturalH = CGFloat(cgImage.height) / scale
+        let ratio = min(1.0, min(520 / max(1, naturalW), 680 / max(1, naturalH)))
+        let size = NSSize(width: max(80, naturalW * ratio), height: max(80, naturalH * ratio))
+        let sf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = CGRect(x: sf.midX - size.width / 2, y: sf.midY - size.height / 2, width: size.width, height: size.height)
+        PinWindowManager.shared.pin(cgImage: cgImage, at: frame)
+    }
+
+    @objc private func saveImage() {
+        if let url = ImageIOHelper.saveWithDialog(cgImage: cgImage, prefix: "LumiShot_Long") {
+            FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+        }
+    }
+
+    @objc private func copyImage() {
+        ImageIOHelper.copyToPasteboard(cgImage: cgImage)
+        FloatingHUDToast.show("已复制长截图到剪贴板")
+    }
+}

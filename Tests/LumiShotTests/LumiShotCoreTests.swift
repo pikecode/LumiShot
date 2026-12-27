@@ -1,0 +1,168 @@
+import Foundation
+import CoreGraphics
+import LumiShotCore
+
+var passedCount = 0
+var failedCount = 0
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if condition() {
+        passedCount += 1
+        print("  [PASS] \(message)")
+    } else {
+        failedCount += 1
+        print("  [FAIL] \(message)")
+    }
+}
+
+func cgImageFromRGBA(_ bytes: [UInt8], width: Int, height: Int) -> CGImage {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let data = Data(bytes)
+    let provider = CGDataProvider(data: data as CFData)!
+    return CGImage(
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bitsPerPixel: 32,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: false,
+        intent: .defaultIntent
+    )!
+}
+
+func makeSyntheticImage(width: Int, height: Int, yOffset: Int) -> CGImage {
+    var bytes = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        let docY = y + yOffset
+        let blockId = docY / 28
+        let inBlockY = docY % 28
+        for x in 0..<width {
+            let idx = (y * width + x) * 4
+            let hash = ((blockId &* 2654435761) ^ ((x / 12) &* 40503)) & 0xFF
+            let isTextBand = (inBlockY >= 6 && inBlockY <= 20) && (x >= 16 && x < width - 16)
+            if isTextBand && (hash % 3 != 0) {
+                bytes[idx]     = UInt8((hash &* 3) & 0xFF)
+                bytes[idx + 1] = UInt8(((docY * 5 + x * 2) % 210) + 20)
+                bytes[idx + 2] = UInt8(((blockId * 47 + x) % 220) + 15)
+                bytes[idx + 3] = 255
+            } else {
+                bytes[idx]     = 248
+                bytes[idx + 1] = 249
+                bytes[idx + 2] = 252
+                bytes[idx + 3] = 255
+            }
+        }
+    }
+    return cgImageFromRGBA(bytes, width: width, height: height)
+}
+
+func makeSyntheticImageWithStickyBars(
+    width: Int,
+    viewportHeight: Int,
+    headerHeight: Int,
+    footerHeight: Int,
+    bodyYOffset: Int
+) -> CGImage {
+    var bytes = [UInt8](repeating: 255, count: width * viewportHeight * 4)
+    for y in 0..<viewportHeight {
+        for x in 0..<width {
+            let idx = (y * width + x) * 4
+            if y < headerHeight {
+                bytes[idx] = 35; bytes[idx + 1] = 42; bytes[idx + 2] = 56; bytes[idx + 3] = 255
+            } else if y >= viewportHeight - footerHeight {
+                bytes[idx] = 230; bytes[idx + 1] = 234; bytes[idx + 2] = 240; bytes[idx + 3] = 255
+            } else {
+                let docY = (y - headerHeight) + bodyYOffset
+                let blockId = docY / 24
+                let inBlockY = docY % 24
+                let hash = ((blockId &* 1103515245) ^ ((x / 10) &* 12345)) & 0xFF
+                if inBlockY >= 5 && inBlockY <= 17 && x >= 14 && x < width - 14 && (hash % 3 != 0) {
+                    bytes[idx]     = UInt8((hash &* 7) & 0xFF)
+                    bytes[idx + 1] = UInt8(((docY * 3 + x) % 200) + 20)
+                    bytes[idx + 2] = UInt8(((blockId * 61) % 200) + 30)
+                    bytes[idx + 3] = 255
+                } else {
+                    bytes[idx] = 250; bytes[idx + 1] = 250; bytes[idx + 2] = 252; bytes[idx + 3] = 255
+                }
+            }
+        }
+    }
+    return cgImageFromRGBA(bytes, width: width, height: viewportHeight)
+}
+
+print("Running LumiShotCore Self-Test Suite...")
+
+// 1. Default Capture Shortcut (Option + A)
+do {
+    let suiteName = "com.lumishot.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = AppSettingsStore(defaults: defaults)
+    let combo = store.combo(for: .capture)
+    expect(combo?.keyCode == 0x00, "Default capture keyCode is ANSI A (0x00)")
+    expect(combo?.carbonModifiers == CarbonModifierMask.option, "Default capture modifier is Option")
+    expect(combo?.displayString == "⌥A", "Default capture display string is ⌥A")
+
+    // Persistence & conflict resolution
+    let custom = KeyCombo(keyCode: 0x15, carbonModifiers: CarbonModifierMask.command | CarbonModifierMask.shift)
+    expect(custom.displayString == "⇧⌘4", "Custom combo formats as ⇧⌘4")
+    store.setCombo(custom, for: .capture)
+    store.setCombo(custom, for: .scrollingCapture)
+    expect(store.combo(for: .capture) == nil, "Conflicting shortcut cleared from previous action")
+    let reloaded = AppSettingsStore(defaults: defaults)
+    expect(reloaded.combo(for: .scrollingCapture) == custom, "Custom shortcut persists across reload")
+}
+
+// 2. Annotation Rendering + Mosaic Pixelation
+do {
+    let base = makeSyntheticImage(width: 200, height: 120, yOffset: 0)
+    let items: [AnnotationItem] = [
+        AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 10, y: 10), endPoint: CGPoint(x: 90, y: 60), lineWidth: 3, color: .red),
+        AnnotationItem(tool: .arrow, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 140, y: 100), lineWidth: 4, color: .blue),
+        AnnotationItem(tool: .counter, startPoint: CGPoint(x: 150, y: 40), color: .green, counterNumber: 1),
+        AnnotationItem(tool: .mosaic, points: [CGPoint(x: 30, y: 80), CGPoint(x: 120, y: 80)], lineWidth: 4),
+        AnnotationItem(tool: .text, startPoint: CGPoint(x: 40, y: 50), text: "LumiShot", fontSize: 18, color: .yellow)
+    ]
+    let rendered = AnnotationRenderer.renderFinalImage(baseImage: base, selectionSize: CGSize(width: 200, height: 120), annotations: items)
+    expect(rendered != nil && rendered?.width == 200 && rendered?.height == 120, "Annotation + mosaic renders exact output size")
+}
+
+// 3. Scrolling Stitcher (Standard Document)
+do {
+    let stitcher = ImageStitcher()
+    let offsets = [0, 150, 320, 500]
+    for (idx, off) in offsets.enumerated() {
+        let frame = makeSyntheticImage(width: 240, height: 300, yOffset: off)
+        let update = stitcher.appendFrame(frame)
+        expect(!update.wasDuplicate, "Scroll frame \(idx) accepted (delta=\(update.appendedPixels))")
+        if idx > 0 {
+            let expected = off - offsets[idx - 1]
+            expect(abs(update.appendedPixels - expected) <= 2, "Frame \(idx) shift \(update.appendedPixels) matches expected \(expected)")
+        }
+    }
+    let dup = stitcher.appendFrame(makeSyntheticImage(width: 240, height: 300, yOffset: 500))
+    expect(dup.wasDuplicate && dup.appendedPixels == 0, "Duplicate static frame skipped")
+
+    let finalImg = stitcher.makeStitchedImage()
+    expect(finalImg != nil && abs((finalImg?.height ?? 0) - 800) <= 4, "Final stitched height \(finalImg?.height ?? 0) matches expected 800")
+}
+
+// 4. Scrolling Stitcher with Sticky Header & Sticky Footer
+do {
+    let stitcher = ImageStitcher()
+    for off in [0, 140, 290] {
+        let frame = makeSyntheticImageWithStickyBars(width: 240, viewportHeight: 320, headerHeight: 36, footerHeight: 32, bodyYOffset: off)
+        stitcher.appendFrame(frame)
+    }
+    let finalImg = stitcher.makeStitchedImage()
+    let expectedH = 320 + 290 // 610
+    expect(finalImg != nil && abs((finalImg?.height ?? 0) - expectedH) <= 6, "Sticky-bar stitched height \(finalImg?.height ?? 0) matches expected \(expectedH)")
+}
+
+print("\nSummary: \(passedCount) passed, \(failedCount) failed.")
+exit(failedCount == 0 ? 0 : 1)

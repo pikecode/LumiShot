@@ -1,0 +1,1374 @@
+import Foundation
+import AppKit
+import LumiShotCore
+
+public enum CaptureOverlayMode {
+    case screenshot
+    case scrolling
+    case recording
+    case quickOCR
+}
+
+public enum CaptureOverlayResult {
+    case copied(CGImage, NSSize)
+    case saved(CGImage, NSSize)
+    case pinned(CGImage, CGRect)      // image + global AppKit frame
+    case ocr(CGImage)
+    case qrCode(CGImage)
+    case startScrolling(CGRect)       // global AppKit rect
+    case startRecording(CGRect)       // global AppKit rect
+    case cancelled
+}
+
+/// Interactive full-screen overlay view providing:
+/// - Auto window detection & hover highlight
+/// - Real-time pixel loupe magnifier & HEX color picker (press C to copy color)
+/// - Selection dragging, 8-handle resizing, keyboard nudging
+/// - Complete annotation drawing (rect, ellipse, arrow, line, brush, highlighter, mosaic, counter, inline text)
+/// - Floating glass toolbar anchored cleanly to selection
+public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
+    private let snapshot: DisplaySnapshot
+    private let localWindows: [DetectedWindowInfo]
+    private let mode: CaptureOverlayMode
+    private let onComplete: (CaptureOverlayResult) -> Void
+
+    private enum SelectionState {
+        case idle
+        case draggingNew(start: CGPoint)
+        case selected
+        case movingSelection(startMouse: CGPoint, initialRect: CGRect)
+        case resizingSelection(handle: ResizeHandle, startMouse: CGPoint, initialRect: CGRect)
+        case drawingAnnotation
+    }
+
+    private enum ResizeHandle: CaseIterable {
+        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    }
+
+    private var state: SelectionState = .idle
+    private var selectionRect: CGRect = .zero
+    private var hoveredWindowRect: CGRect?
+    private var mouseLocation: CGPoint = .zero
+    private var isMouseInside: Bool = false
+
+    // Annotation state
+    private var activeTool: AnnotationTool = .none
+    private var activeColor: RGBAColor = .red
+    private var activeLineWidth: CGFloat = 3.0
+    private var annotations: [AnnotationItem] = []
+    private var redoStack: [AnnotationItem] = []
+    private var currentAnnotation: AnnotationItem?
+    private var nextCounterNumber: Int = 1
+
+    // Cached cropped + mosaic images for live mosaic preview
+    private var cachedSelectionRectForMosaic: CGRect = .zero
+    private var cachedSelectionBaseImage: CGImage?
+    private var cachedSelectionMosaicImage: CGImage?
+
+    // Inline text editor
+    private var activeTextField: NSTextField?
+    private var activeTextPointLocal: CGPoint = .zero
+
+    // Floating toolbar container
+    private var toolbarContainer: NSVisualEffectView?
+    private var subToolbarContainer: NSVisualEffectView?
+    private var toolButtons: [AnnotationTool: NSButton] = [:]
+    private var colorButtons: [NSButton] = []
+    private var widthButtons: [NSButton] = []
+
+    // Pixel buffer for instant color picking without repeated CGImage locks
+    private var pixelRGBA: [UInt8] = []
+    private var pixelWidth: Int = 0
+    private var pixelHeight: Int = 0
+
+    // Toast feedback inside overlay (e.g. "已复制色值 #FF3B30")
+    private var toastMessage: String?
+    private var toastTimer: Timer?
+
+    private var trackingArea: NSTrackingArea?
+
+    public init(
+        frame: NSRect,
+        snapshot: DisplaySnapshot,
+        windows: [DetectedWindowInfo],
+        mode: CaptureOverlayMode,
+        onComplete: @escaping (CaptureOverlayResult) -> Void
+    ) {
+        self.snapshot = snapshot
+        self.mode = mode
+        self.onComplete = onComplete
+
+        // Convert global window frames to local screen coordinates
+        let origin = snapshot.screen.frame.origin
+        let screenLocalBounds = CGRect(origin: .zero, size: snapshot.screen.frame.size)
+        self.localWindows = windows.compactMap { win in
+            let local = CGRect(
+                x: win.appKitFrame.origin.x - origin.x,
+                y: win.appKitFrame.origin.y - origin.y,
+                width: win.appKitFrame.width,
+                height: win.appKitFrame.height
+            ).intersection(screenLocalBounds)
+            guard local.width >= 20, local.height >= 20 else { return nil }
+            return DetectedWindowInfo(windowID: win.windowID, ownerName: win.ownerName, title: win.title, appKitFrame: local)
+        }
+
+        super.init(frame: frame)
+        wantsLayer = true
+        extractPixelDataForColorPicker()
+        buildFloatingToolbars()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override var acceptsFirstResponder: Bool { true }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    // MARK: - Pixel Buffer for Loupe & Color Picker
+
+    private func extractPixelDataForColorPicker() {
+        let img = snapshot.cgImage
+        pixelWidth = img.width
+        pixelHeight = img.height
+        let bytesPerRow = pixelWidth * 4
+        var buffer = [UInt8](repeating: 0, count: bytesPerRow * pixelHeight)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        buffer.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress,
+                  let ctx = CGContext(data: ptr, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: cs, bitmapInfo: bitmapInfo) else { return }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        }
+        pixelRGBA = buffer
+    }
+
+    private func colorAt(viewPoint: CGPoint) -> (r: UInt8, g: UInt8, b: UInt8, hex: String)? {
+        guard pixelWidth > 0, pixelHeight > 0, !pixelRGBA.isEmpty else { return nil }
+        let scaleX = CGFloat(pixelWidth) / bounds.width
+        let scaleY = CGFloat(pixelHeight) / bounds.height
+        let px = Int((viewPoint.x * scaleX).rounded())
+        let py = Int(((bounds.height - viewPoint.y) * scaleY).rounded())
+        guard px >= 0, px < pixelWidth, py >= 0, py < pixelHeight else { return nil }
+        let idx = (py * pixelWidth + px) * 4
+        guard idx + 2 < pixelRGBA.count else { return nil }
+        let r = pixelRGBA[idx]
+        let g = pixelRGBA[idx + 1]
+        let b = pixelRGBA[idx + 2]
+        let hex = String(format: "#%02X%02X%02X", r, g, b)
+        return (r, g, b, hex)
+    }
+
+    // MARK: - Drawing
+
+    public override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        // 1. Draw frozen full-screen background
+        ctx.draw(snapshot.cgImage, in: bounds)
+
+        // 2. Determine highlight rect (either active selection or hovered window)
+        let activeRect: CGRect
+        if selectionRect.width >= 2, selectionRect.height >= 2 {
+            activeRect = selectionRect
+        } else if let hovered = hoveredWindowRect, case .idle = state {
+            activeRect = hovered
+        } else {
+            activeRect = .zero
+        }
+
+        // 3. Draw dark dimmed overlay everywhere EXCEPT inside activeRect
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.42).cgColor)
+        if activeRect != .zero {
+            let path = CGMutablePath()
+            path.addRect(bounds)
+            path.addRect(activeRect)
+            ctx.addPath(path)
+            ctx.fillPath(using: .evenOdd)
+        } else {
+            ctx.fill(bounds)
+        }
+        ctx.restoreGState()
+
+        // 4. Draw annotations inside selectionRect
+        if selectionRect.width >= 2, selectionRect.height >= 2 {
+            ensureMosaicCacheIfNeeded()
+
+            ctx.saveGState()
+            ctx.clip(to: selectionRect)
+            ctx.translateBy(x: selectionRect.origin.x, y: selectionRect.origin.y)
+
+            for item in annotations {
+                AnnotationRenderer.draw(
+                    item: item,
+                    in: ctx,
+                    selectionSize: selectionRect.size,
+                    baseImage: cachedSelectionBaseImage,
+                    mosaicImage: cachedSelectionMosaicImage
+                )
+            }
+            if let live = currentAnnotation {
+                AnnotationRenderer.draw(
+                    item: live,
+                    in: ctx,
+                    selectionSize: selectionRect.size,
+                    baseImage: cachedSelectionBaseImage,
+                    mosaicImage: cachedSelectionMosaicImage
+                )
+            }
+            ctx.restoreGState()
+
+            // Selection border
+            let borderColor: NSColor
+            switch mode {
+            case .recording: borderColor = NSColor(srgbRed: 0.98, green: 0.25, blue: 0.28, alpha: 1)
+            case .scrolling: borderColor = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.45, alpha: 1)
+            case .quickOCR:  borderColor = NSColor(srgbRed: 0.65, green: 0.40, blue: 1.0, alpha: 1)
+            case .screenshot: borderColor = NSColor(srgbRed: 0.15, green: 0.62, blue: 1.0, alpha: 1)
+            }
+
+            ctx.saveGState()
+            ctx.setStrokeColor(borderColor.cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.stroke(selectionRect.insetBy(dx: -0.9, dy: -0.9))
+            ctx.restoreGState()
+
+            // Resize handles (only when tool == .none and in selected state)
+            if activeTool == .none {
+                drawResizeHandles(in: ctx, rect: selectionRect, accent: borderColor)
+            }
+
+            // Dimension badge above selection
+            drawDimensionBadge(in: ctx, rect: selectionRect)
+        } else if let hovered = hoveredWindowRect, case .idle = state {
+            // Highlight hovered window border
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(srgbRed: 0.15, green: 0.68, blue: 1.0, alpha: 0.95).cgColor)
+            ctx.setLineWidth(2.5)
+            ctx.stroke(hovered.insetBy(dx: 1, dy: 1))
+            ctx.restoreGState()
+            drawDimensionBadge(in: ctx, rect: hovered)
+        }
+
+        // 5. Draw Loupe Magnifier when idle or dragging new selection or resizing
+        let shouldShowLoupe: Bool
+        switch state {
+        case .idle, .draggingNew, .resizingSelection:
+            shouldShowLoupe = isMouseInside
+        default:
+            shouldShowLoupe = false
+        }
+        if shouldShowLoupe {
+            drawLoupeMagnifier(in: ctx, at: mouseLocation)
+        }
+
+        // 6. Top mode hint banner when idle
+        if case .idle = state, isMouseInside {
+            drawModeBanner(in: ctx)
+        }
+
+        // 7. Toast message if present
+        if let msg = toastMessage {
+            drawToast(msg, in: ctx)
+        }
+    }
+
+    private func drawResizeHandles(in ctx: CGContext, rect: CGRect, accent: NSColor) {
+        let size: CGFloat = 8
+        for handle in ResizeHandle.allCases {
+            let pt = handlePoint(handle, in: rect)
+            let hRect = CGRect(x: pt.x - size / 2, y: pt.y - size / 2, width: size, height: size)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: hRect)
+            ctx.setStrokeColor(accent.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: hRect)
+        }
+    }
+
+    private func drawDimensionBadge(in ctx: CGContext, rect: CGRect) {
+        let scale = snapshot.backingScaleFactor
+        let pw = Int((rect.width * scale).rounded())
+        let ph = Int((rect.height * scale).rounded())
+        let text = "\(Int(rect.width.rounded())) × \(Int(rect.height.rounded()))  (\(pw)×\(ph)px)" as NSString
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let size = text.size(withAttributes: attrs)
+        let padX: CGFloat = 8
+        let padY: CGFloat = 4
+        let badgeW = size.width + padX * 2
+        let badgeH = size.height + padY * 2
+
+        var bx = rect.minX
+        var by = rect.maxY + 6
+        if by + badgeH > bounds.height - 6 {
+            by = rect.maxY - badgeH - 6
+        }
+        bx = min(max(6, bx), bounds.width - badgeW - 6)
+
+        let badgeRect = CGRect(x: bx, y: by, width: badgeW, height: badgeH)
+        let rounded = CGPath(roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.75).cgColor)
+        ctx.addPath(rounded)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        text.draw(at: CGPoint(x: bx + padX, y: by + padY), withAttributes: attrs)
+    }
+
+    private func drawModeBanner(in ctx: CGContext) {
+        let hint: String
+        switch mode {
+        case .screenshot: hint = "拖拽框选区域或点击高亮窗口  •  按 C 复制色值  •  ESC 取消"
+        case .scrolling:  hint = "框选需要滚动长截图的区域  •  松开后进入滚动拼接  •  ESC 取消"
+        case .recording:  hint = "框选需要录屏的区域  •  松开后开始录制  •  ESC 取消"
+        case .quickOCR:   hint = "框选需要识别文字的区域  •  松开后自动离线 OCR  •  ESC 取消"
+        }
+        let nsStr = hint as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = nsStr.size(withAttributes: attrs)
+        let padX: CGFloat = 14
+        let padY: CGFloat = 7
+        let w = textSize.width + padX * 2
+        let h = textSize.height + padY * 2
+        let rect = CGRect(x: (bounds.width - w) / 2, y: bounds.height - h - 22, width: w, height: h)
+
+        ctx.saveGState()
+        let path = CGPath(roundedRect: rect, cornerWidth: h / 2, cornerHeight: h / 2, transform: nil)
+        ctx.setFillColor(NSColor(white: 0.08, alpha: 0.80).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setLineWidth(1)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        nsStr.draw(at: CGPoint(x: rect.minX + padX, y: rect.minY + padY), withAttributes: attrs)
+    }
+
+    private func drawLoupeMagnifier(in ctx: CGContext, at pt: CGPoint) {
+        let gridCount = 11 // 11x11 pixels zoomed
+        let cellSize: CGFloat = 11
+        let zoomSize = CGFloat(gridCount) * cellSize // 121
+        let infoHeight: CGFloat = 42
+        let totalW = zoomSize
+        let totalH = zoomSize + infoHeight
+
+        // Position loupe near cursor without leaving screen bounds
+        var lx = pt.x + 22
+        var ly = pt.y - totalH - 22
+        if lx + totalW > bounds.width - 10 { lx = pt.x - totalW - 22 }
+        if ly < 10 { ly = pt.y + 22 }
+
+        let containerRect = CGRect(x: lx, y: ly, width: totalW, height: totalH)
+        let zoomRect = CGRect(x: lx, y: ly + infoHeight, width: zoomSize, height: zoomSize)
+
+        ctx.saveGState()
+        let clipPath = CGPath(roundedRect: containerRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        ctx.addPath(clipPath)
+        ctx.clip()
+
+        // Fill dark panel background
+        ctx.setFillColor(NSColor(white: 0.10, alpha: 0.92).cgColor)
+        ctx.fill(containerRect)
+
+        // Draw zoomed pixels
+        let scaleX = CGFloat(pixelWidth) / bounds.width
+        let scaleY = CGFloat(pixelHeight) / bounds.height
+        let centerPX = Int((pt.x * scaleX).rounded())
+        let centerPY = Int(((bounds.height - pt.y) * scaleY).rounded())
+        let half = gridCount / 2
+
+        for row in 0..<gridCount {
+            for col in 0..<gridCount {
+                let sx = centerPX + (col - half)
+                let sy = centerPY + (row - half)
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+                if sx >= 0, sx < pixelWidth, sy >= 0, sy < pixelHeight {
+                    let idx = (sy * pixelWidth + sx) * 4
+                    if idx + 2 < pixelRGBA.count {
+                        r = CGFloat(pixelRGBA[idx]) / 255.0
+                        g = CGFloat(pixelRGBA[idx + 1]) / 255.0
+                        b = CGFloat(pixelRGBA[idx + 2]) / 255.0
+                    }
+                }
+                let cellX = zoomRect.minX + CGFloat(col) * cellSize
+                // Flip row because pixel Y goes downward while AppKit Y goes upward
+                let cellY = zoomRect.maxY - CGFloat(row + 1) * cellSize
+                ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+                ctx.fill(CGRect(x: cellX, y: cellY, width: cellSize, height: cellSize))
+            }
+        }
+
+        // Subtle pixel grid lines
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+        ctx.setLineWidth(0.5)
+        for i in 1..<gridCount {
+            let x = zoomRect.minX + CGFloat(i) * cellSize
+            ctx.move(to: CGPoint(x: x, y: zoomRect.minY))
+            ctx.addLine(to: CGPoint(x: x, y: zoomRect.maxY))
+            let y = zoomRect.minY + CGFloat(i) * cellSize
+            ctx.move(to: CGPoint(x: zoomRect.minX, y: y))
+            ctx.addLine(to: CGPoint(x: zoomRect.maxX, y: y))
+        }
+        ctx.strokePath()
+
+        // Center pixel highlight square
+        let centerCell = CGRect(
+            x: zoomRect.minX + CGFloat(half) * cellSize,
+            y: zoomRect.maxY - CGFloat(half + 1) * cellSize,
+            width: cellSize,
+            height: cellSize
+        )
+        ctx.setStrokeColor(NSColor(srgbRed: 0.15, green: 0.72, blue: 1.0, alpha: 1).cgColor)
+        ctx.setLineWidth(1.8)
+        ctx.stroke(centerCell)
+
+        // Color info text
+        if let info = colorAt(viewPoint: pt) {
+            let swatchRect = CGRect(x: lx + 8, y: ly + 22, width: 12, height: 12)
+            ctx.setFillColor(CGColor(srgbRed: CGFloat(info.r)/255, green: CGFloat(info.g)/255, blue: CGFloat(info.b)/255, alpha: 1))
+            ctx.fill(swatchRect)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.5).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.stroke(swatchRect)
+
+            let hexStr = "\(info.hex)  (C复制)" as NSString
+            let hexAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            hexStr.draw(at: CGPoint(x: lx + 25, y: ly + 22), withAttributes: hexAttrs)
+
+            let coordStr = "X:\(Int(pt.x)) Y:\(Int(bounds.height - pt.y))" as NSString
+            let coordAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+            ]
+            coordStr.draw(at: CGPoint(x: lx + 8, y: ly + 6), withAttributes: coordAttrs)
+        }
+
+        ctx.restoreGState()
+
+        // Outer border
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
+        ctx.setLineWidth(1)
+        ctx.addPath(clipPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawToast(_ text: String, in ctx: CGContext) {
+        let nsStr = text as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let sz = nsStr.size(withAttributes: attrs)
+        let padX: CGFloat = 16
+        let padY: CGFloat = 9
+        let rect = CGRect(
+            x: (bounds.width - sz.width - padX * 2) / 2,
+            y: bounds.height * 0.52,
+            width: sz.width + padX * 2,
+            height: sz.height + padY * 2
+        )
+        let path = CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.84).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        ctx.restoreGState()
+        nsStr.draw(at: CGPoint(x: rect.minX + padX, y: rect.minY + padY), withAttributes: attrs)
+    }
+
+    private func showToast(_ text: String) {
+        toastMessage = text
+        toastTimer?.invalidate()
+        toastTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: false) { [weak self] _ in
+            self?.toastMessage = nil
+            self?.needsDisplay = true
+        }
+        needsDisplay = true
+    }
+
+    // MARK: - Mouse Events
+
+    public override func mouseEntered(with event: NSEvent) {
+        isMouseInside = true
+        mouseLocation = convert(event.locationInWindow, from: nil)
+        updateHoveredWindow()
+        needsDisplay = true
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        isMouseInside = false
+        needsDisplay = true
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        isMouseInside = true
+        mouseLocation = convert(event.locationInWindow, from: nil)
+        if case .idle = state {
+            updateHoveredWindow()
+            NSCursor.crosshair.set()
+        } else if case .selected = state {
+            updateCursorForSelectedState(at: mouseLocation)
+        }
+        needsDisplay = true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        commitActiveTextFieldIfNeeded()
+        let pt = convert(event.locationInWindow, from: nil)
+        mouseLocation = pt
+
+        // Double click inside selection -> copy immediately (in screenshot mode with no drawing tool)
+        if event.clickCount == 2, case .selected = state, selectionRect.contains(pt), activeTool == .none {
+            performCopyAction()
+            return
+        }
+
+        switch state {
+        case .idle:
+            state = .draggingNew(start: pt)
+            selectionRect = CGRect(origin: pt, size: .zero)
+            hideToolbars()
+            needsDisplay = true
+
+        case .selected:
+            // If an annotation tool is active and click is inside selection, start drawing
+            if activeTool != .none, selectionRect.contains(pt) {
+                let localPt = CGPoint(x: pt.x - selectionRect.minX, y: pt.y - selectionRect.minY)
+                if activeTool == .text {
+                    beginInlineTextInput(at: pt, localPoint: localPt)
+                    return
+                } else if activeTool == .counter {
+                    let item = AnnotationItem(
+                        tool: .counter,
+                        startPoint: localPt,
+                        lineWidth: activeLineWidth,
+                        color: activeColor,
+                        counterNumber: nextCounterNumber
+                    )
+                    nextCounterNumber += 1
+                    annotations.append(item)
+                    redoStack.removeAll()
+                    needsDisplay = true
+                    return
+                } else {
+                    state = .drawingAnnotation
+                    currentAnnotation = AnnotationItem(
+                        tool: activeTool,
+                        startPoint: localPt,
+                        endPoint: localPt,
+                        points: [localPt],
+                        lineWidth: activeLineWidth,
+                        color: activeColor
+                    )
+                    needsDisplay = true
+                    return
+                }
+            }
+
+            // Check resize handles first
+            if activeTool == .none, let handle = hitTestResizeHandle(at: pt) {
+                state = .resizingSelection(handle: handle, startMouse: pt, initialRect: selectionRect)
+                hideToolbars()
+                return
+            }
+
+            // Check move selection
+            if activeTool == .none, selectionRect.contains(pt) {
+                state = .movingSelection(startMouse: pt, initialRect: selectionRect)
+                hideToolbars()
+                return
+            }
+
+            // Click outside selection -> start a fresh selection (if no annotations yet)
+            if annotations.isEmpty {
+                state = .draggingNew(start: pt)
+                selectionRect = CGRect(origin: pt, size: .zero)
+                hideToolbars()
+                needsDisplay = true
+            }
+
+        default:
+            break
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let pt = clampToBounds(convert(event.locationInWindow, from: nil))
+        mouseLocation = pt
+
+        switch state {
+        case .draggingNew(let start):
+            selectionRect = AnnotationRenderer.normalizedRect(from: start, to: pt)
+            needsDisplay = true
+
+        case .movingSelection(let startMouse, let initialRect):
+            let dx = pt.x - startMouse.x
+            let dy = pt.y - startMouse.y
+            var moved = initialRect.offsetBy(dx: dx, dy: dy)
+            moved.origin.x = min(max(0, moved.origin.x), bounds.width - moved.width)
+            moved.origin.y = min(max(0, moved.origin.y), bounds.height - moved.height)
+            selectionRect = moved
+            needsDisplay = true
+
+        case .resizingSelection(let handle, let startMouse, let initialRect):
+            selectionRect = applyResize(handle: handle, initial: initialRect, deltaX: pt.x - startMouse.x, deltaY: pt.y - startMouse.y)
+            needsDisplay = true
+
+        case .drawingAnnotation:
+            guard var item = currentAnnotation else { return }
+            let localPt = CGPoint(
+                x: min(max(0, pt.x - selectionRect.minX), selectionRect.width),
+                y: min(max(0, pt.y - selectionRect.minY), selectionRect.height)
+            )
+            item.endPoint = localPt
+            if item.tool == .freehand || item.tool == .highlighter || item.tool == .mosaic {
+                if let last = item.points.last, hypot(last.x - localPt.x, last.y - localPt.y) >= 2.0 {
+                    item.points.append(localPt)
+                }
+            }
+            currentAnnotation = item
+            needsDisplay = true
+
+        default:
+            break
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let pt = clampToBounds(convert(event.locationInWindow, from: nil))
+        mouseLocation = pt
+
+        switch state {
+        case .draggingNew:
+            if selectionRect.width < 6 || selectionRect.height < 6 {
+                // Single click -> select hovered window if available!
+                if let hovered = hoveredWindowRect {
+                    selectionRect = hovered
+                } else {
+                    state = .idle
+                    selectionRect = .zero
+                    needsDisplay = true
+                    return
+                }
+            }
+            state = .selected
+            handleSelectionFinalizedIfDirectMode()
+
+        case .movingSelection, .resizingSelection:
+            state = .selected
+            positionAndShowToolbars()
+            needsDisplay = true
+
+        case .drawingAnnotation:
+            if let finished = currentAnnotation {
+                let valid: Bool
+                switch finished.tool {
+                case .freehand, .highlighter, .mosaic:
+                    valid = finished.points.count >= 2 || hypot(finished.endPoint.x - finished.startPoint.x, finished.endPoint.y - finished.startPoint.y) >= 4
+                default:
+                    valid = hypot(finished.endPoint.x - finished.startPoint.x, finished.endPoint.y - finished.startPoint.y) >= 4
+                }
+                if valid {
+                    annotations.append(finished)
+                    redoStack.removeAll()
+                }
+            }
+            currentAnnotation = nil
+            state = .selected
+            needsDisplay = true
+
+        default:
+            break
+        }
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        if case .selected = state {
+            if activeTool != .none {
+                selectTool(.none)
+            } else {
+                // Right-click resets selection if selected, or cancels if idle
+                resetToIdle()
+            }
+        } else {
+            onComplete(.cancelled)
+        }
+    }
+
+    private func handleSelectionFinalizedIfDirectMode() {
+        switch mode {
+        case .scrolling:
+            let global = globalRect(fromLocal: selectionRect)
+            onComplete(.startScrolling(global))
+        case .recording:
+            let global = globalRect(fromLocal: selectionRect)
+            onComplete(.startRecording(global))
+        case .quickOCR:
+            if let img = renderFinalCroppedImage() {
+                onComplete(.ocr(img))
+            } else {
+                onComplete(.cancelled)
+            }
+        case .screenshot:
+            positionAndShowToolbars()
+            needsDisplay = true
+        }
+    }
+
+    // MARK: - Keyboard Events
+
+    public override func keyDown(with event: NSEvent) {
+        // ESC
+        if event.keyCode == 53 {
+            if activeTextField != nil {
+                cancelActiveTextField()
+                return
+            }
+            onComplete(.cancelled)
+            return
+        }
+
+        // Return / Enter -> Copy & finish
+        if (event.keyCode == 36 || event.keyCode == 76), case .selected = state {
+            commitActiveTextFieldIfNeeded()
+            performCopyAction()
+            return
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Cmd+Z / Cmd+Shift+Z -> Undo / Redo
+        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if flags.contains(.shift) {
+                performRedo()
+            } else {
+                performUndo()
+            }
+            return
+        }
+
+        // Cmd+S -> Save
+        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s", case .selected = state {
+            performSaveAction()
+            return
+        }
+
+        // Cmd+C -> Copy
+        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c", case .selected = state {
+            performCopyAction()
+            return
+        }
+
+        // Plain 'C' -> Copy hovered color HEX when idle or loupe visible
+        if flags.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "c" {
+            if let info = colorAt(viewPoint: mouseLocation) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(info.hex, forType: .string)
+                showToast("已复制色值 \(info.hex)")
+                return
+            }
+        }
+
+        // Arrow keys -> 1px selection nudge when selected and tool == .none
+        if case .selected = state, activeTool == .none {
+            let step: CGFloat = flags.contains(.shift) ? 10 : 1
+            switch event.keyCode {
+            case 123: selectionRect.origin.x = max(0, selectionRect.origin.x - step); positionAndShowToolbars(); needsDisplay = true
+            case 124: selectionRect.origin.x = min(bounds.width - selectionRect.width, selectionRect.origin.x + step); positionAndShowToolbars(); needsDisplay = true
+            case 125: selectionRect.origin.y = max(0, selectionRect.origin.y - step); positionAndShowToolbars(); needsDisplay = true
+            case 126: selectionRect.origin.y = min(bounds.height - selectionRect.height, selectionRect.origin.y + step); positionAndShowToolbars(); needsDisplay = true
+            default: break
+            }
+        }
+    }
+
+    // MARK: - Inline Text Editing
+
+    private func beginInlineTextInput(at viewPoint: CGPoint, localPoint: CGPoint) {
+        commitActiveTextFieldIfNeeded()
+
+        let tf = NSTextField(frame: CGRect(x: viewPoint.x, y: viewPoint.y - 12, width: 220, height: 30))
+        tf.font = NSFont.systemFont(ofSize: max(16, activeLineWidth * 5.5), weight: .semibold)
+        tf.textColor = activeColor.nsColor
+        tf.backgroundColor = NSColor.black.withAlphaComponent(0.35)
+        tf.isBezeled = false
+        tf.drawsBackground = true
+        tf.focusRingType = .none
+        tf.placeholderString = "输入文字，回车确认"
+        tf.delegate = self
+        tf.wantsLayer = true
+        tf.layer?.cornerRadius = 4
+        tf.layer?.borderColor = activeColor.cgColor
+        tf.layer?.borderWidth = 1
+
+        addSubview(tf)
+        window?.makeFirstResponder(tf)
+        activeTextField = tf
+        activeTextPointLocal = localPoint
+    }
+
+    private func commitActiveTextFieldIfNeeded() {
+        guard let tf = activeTextField else { return }
+        let trimmed = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let item = AnnotationItem(
+                tool: .text,
+                startPoint: CGPoint(x: activeTextPointLocal.x, y: activeTextPointLocal.y - 8),
+                text: trimmed,
+                fontSize: max(16, activeLineWidth * 5.5),
+                lineWidth: activeLineWidth,
+                color: activeColor
+            )
+            annotations.append(item)
+            redoStack.removeAll()
+        }
+        tf.removeFromSuperview()
+        activeTextField = nil
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
+
+    private func cancelActiveTextField() {
+        activeTextField?.removeFromSuperview()
+        activeTextField = nil
+        window?.makeFirstResponder(self)
+    }
+
+    public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            commitActiveTextFieldIfNeeded()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelActiveTextField()
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Floating Toolbars
+
+    private func buildFloatingToolbars() {
+        // Main Toolbar
+        let mainBar = NSVisualEffectView()
+        mainBar.material = .hudWindow
+        mainBar.blendingMode = .withinWindow
+        mainBar.state = .active
+        mainBar.wantsLayer = true
+        mainBar.layer?.cornerRadius = 9
+        mainBar.layer?.borderWidth = 0.8
+        mainBar.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        mainBar.isHidden = true
+
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 2
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        mainBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: mainBar.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: mainBar.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: mainBar.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: mainBar.bottomAnchor)
+        ])
+
+        // Annotation tools
+        let drawTools: [AnnotationTool] = [.rectangle, .ellipse, .arrow, .line, .freehand, .highlighter, .mosaic, .counter, .text]
+        for tool in drawTools {
+            let btn = makeToolbarButton(symbol: tool.sfSymbol, tooltip: tool.label, tint: nil) { [weak self] in
+                guard let self else { return }
+                self.selectTool(self.activeTool == tool ? .none : tool)
+            }
+            toolButtons[tool] = btn
+            stack.addArrangedSubview(btn)
+        }
+
+        stack.addArrangedSubview(makeSeparator())
+
+        // Undo
+        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)", tint: nil) { [weak self] in
+            self?.performUndo()
+        })
+
+        stack.addArrangedSubview(makeSeparator())
+
+        // Advanced Actions: OCR, QR, Scrolling, Record, Pin
+        stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: "OCR 文字识别", tint: nil) { [weak self] in
+            self?.performOCRAction()
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: "识别二维码", tint: nil) { [weak self] in
+            self?.performQRAction()
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: "以此选区滚动长截图", tint: NSColor.systemGreen) { [weak self] in
+            self?.performScrollingAction()
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: "以此选区录屏", tint: NSColor.systemRed) { [weak self] in
+            self?.performRecordAction()
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: "桌面置顶贴图", tint: NSColor.systemOrange) { [weak self] in
+            self?.performPinAction()
+        })
+
+        stack.addArrangedSubview(makeSeparator())
+
+        // Save, Cancel, Done/Copy
+        stack.addArrangedSubview(makeToolbarButton(symbol: "square.and.arrow.down", tooltip: "保存图片 (⌘S)", tint: nil) { [weak self] in
+            self?.performSaveAction()
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "xmark", tooltip: "取消 (ESC)", tint: NSColor.systemRed) { [weak self] in
+            self?.onComplete(.cancelled)
+        })
+        stack.addArrangedSubview(makeToolbarButton(symbol: "checkmark.circle.fill", tooltip: "复制到剪贴板 (Enter)", tint: NSColor.systemGreen) { [weak self] in
+            self?.performCopyAction()
+        })
+
+        addSubview(mainBar)
+        toolbarContainer = mainBar
+
+        // Sub-Toolbar (Colors + Line Widths)
+        let subBar = NSVisualEffectView()
+        subBar.material = .hudWindow
+        subBar.blendingMode = .withinWindow
+        subBar.state = .active
+        subBar.wantsLayer = true
+        subBar.layer?.cornerRadius = 8
+        subBar.layer?.borderWidth = 0.8
+        subBar.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        subBar.isHidden = true
+
+        let subStack = NSStackView()
+        subStack.orientation = .horizontal
+        subStack.spacing = 6
+        subStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        subStack.translatesAutoresizingMaskIntoConstraints = false
+        subBar.addSubview(subStack)
+        NSLayoutConstraint.activate([
+            subStack.leadingAnchor.constraint(equalTo: subBar.leadingAnchor),
+            subStack.trailingAnchor.constraint(equalTo: subBar.trailingAnchor),
+            subStack.topAnchor.constraint(equalTo: subBar.topAnchor),
+            subStack.bottomAnchor.constraint(equalTo: subBar.bottomAnchor)
+        ])
+
+        // Line widths
+        let widths: [(CGFloat, CGFloat, String)] = [(2.0, 6, "细"), (3.5, 9, "中"), (6.0, 13, "粗")]
+        for (lw, dotSize, tip) in widths {
+            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+            btn.isBordered = false
+            btn.title = ""
+            btn.toolTip = "粗细：\(tip)"
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 11
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 22),
+                btn.heightAnchor.constraint(equalToConstant: 22)
+            ])
+            let dot = NSView()
+            dot.wantsLayer = true
+            dot.layer?.backgroundColor = NSColor.white.cgColor
+            dot.layer?.cornerRadius = dotSize / 2
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+                dot.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
+                dot.widthAnchor.constraint(equalToConstant: dotSize),
+                dot.heightAnchor.constraint(equalToConstant: dotSize)
+            ])
+            btn.tag = Int(lw * 10)
+            btn.onClick = { [weak self] in
+                self?.activeLineWidth = lw
+                self?.refreshSubToolbarHighlights()
+            }
+            widthButtons.append(btn)
+            subStack.addArrangedSubview(btn)
+        }
+
+        subStack.addArrangedSubview(makeSeparator())
+
+        // Color swatches
+        for (idx, color) in RGBAColor.palette.enumerated() {
+            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+            btn.isBordered = false
+            btn.title = ""
+            btn.wantsLayer = true
+            btn.layer?.backgroundColor = color.cgColor
+            btn.layer?.cornerRadius = 9
+            btn.layer?.borderWidth = 1.5
+            btn.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 18),
+                btn.heightAnchor.constraint(equalToConstant: 18)
+            ])
+            btn.tag = idx
+            btn.onClick = { [weak self] in
+                self?.activeColor = color
+                self?.refreshSubToolbarHighlights()
+            }
+            colorButtons.append(btn)
+            subStack.addArrangedSubview(btn)
+        }
+
+        addSubview(subBar)
+        subToolbarContainer = subBar
+        refreshSubToolbarHighlights()
+    }
+
+    private func makeToolbarButton(symbol: String, tooltip: String, tint: NSColor?, action: @escaping () -> Void) -> NSButton {
+        let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 30, height: 28))
+        btn.isBordered = false
+        btn.bezelStyle = .regularSquare
+        btn.title = ""
+        btn.toolTip = tooltip
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 6
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            btn.image = img.withSymbolConfiguration(config)
+        }
+        btn.contentTintColor = tint ?? NSColor.white
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 30),
+            btn.heightAnchor.constraint(equalToConstant: 28)
+        ])
+        btn.onClick = action
+        return btn
+    }
+
+    private func makeSeparator() -> NSView {
+        let sep = NSView()
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            sep.widthAnchor.constraint(equalToConstant: 1),
+            sep.heightAnchor.constraint(equalToConstant: 18)
+        ])
+        return sep
+    }
+
+    private func selectTool(_ tool: AnnotationTool) {
+        commitActiveTextFieldIfNeeded()
+        activeTool = tool
+        for (t, btn) in toolButtons {
+            if t == tool {
+                btn.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+            } else {
+                btn.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+        positionAndShowToolbars()
+        needsDisplay = true
+    }
+
+    private func refreshSubToolbarHighlights() {
+        for btn in widthButtons {
+            let isMatch = abs(CGFloat(btn.tag) / 10.0 - activeLineWidth) < 0.2
+            btn.layer?.backgroundColor = isMatch ? NSColor.systemBlue.withAlphaComponent(0.65).cgColor : NSColor.clear.cgColor
+        }
+        for (idx, btn) in colorButtons.enumerated() {
+            let isMatch = RGBAColor.palette[idx] == activeColor
+            btn.layer?.borderWidth = isMatch ? 2.5 : 1.0
+            btn.layer?.borderColor = isMatch ? NSColor.systemBlue.cgColor : NSColor.white.withAlphaComponent(0.45).cgColor
+        }
+    }
+
+    private func positionAndShowToolbars() {
+        guard let mainBar = toolbarContainer, let subBar = subToolbarContainer else { return }
+        mainBar.layoutSubtreeIfNeeded()
+        subBar.layoutSubtreeIfNeeded()
+
+        let mainSize = mainBar.fittingSize
+        let subSize = subBar.fittingSize
+        let showSub = (activeTool != .none)
+
+        let totalHeightNeeded = mainSize.height + (showSub ? (subSize.height + 6) : 0) + 10
+
+        var mx = selectionRect.maxX - mainSize.width
+        mx = min(max(8, mx), bounds.width - mainSize.width - 8)
+
+        var my = selectionRect.minY - mainSize.height - 8
+        var subBelowMain = true
+        if my - (showSub ? subSize.height + 6 : 0) < 8 {
+            // Place above selection if not enough room below
+            if selectionRect.maxY + totalHeightNeeded < bounds.height - 8 {
+                my = selectionRect.maxY + 8
+                subBelowMain = false
+            } else {
+                // Place inside selection bottom
+                my = max(8, selectionRect.minY + 8)
+                subBelowMain = false
+            }
+        }
+
+        mainBar.frame = CGRect(x: mx, y: my, width: mainSize.width, height: mainSize.height)
+        mainBar.isHidden = false
+
+        if showSub {
+            let sx = min(max(8, mx), bounds.width - subSize.width - 8)
+            let sy = subBelowMain ? (my - subSize.height - 6) : (my + mainSize.height + 6)
+            subBar.frame = CGRect(x: sx, y: sy, width: subSize.width, height: subSize.height)
+            subBar.isHidden = false
+        } else {
+            subBar.isHidden = true
+        }
+    }
+
+    private func hideToolbars() {
+        toolbarContainer?.isHidden = true
+        subToolbarContainer?.isHidden = true
+    }
+
+    // MARK: - Actions
+
+    private func performUndo() {
+        guard let last = annotations.popLast() else { return }
+        redoStack.append(last)
+        if last.tool == .counter {
+            nextCounterNumber = max(1, nextCounterNumber - 1)
+        }
+        needsDisplay = true
+    }
+
+    private func performRedo() {
+        guard let item = redoStack.popLast() else { return }
+        annotations.append(item)
+        if item.tool == .counter {
+            nextCounterNumber = max(nextCounterNumber, item.counterNumber + 1)
+        }
+        needsDisplay = true
+    }
+
+    private func performCopyAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.copied(finalImg, selectionRect.size))
+    }
+
+    private func performSaveAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.saved(finalImg, selectionRect.size))
+    }
+
+    private func performPinAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.pinned(finalImg, globalRect(fromLocal: selectionRect)))
+    }
+
+    private func performOCRAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.ocr(finalImg))
+    }
+
+    private func performQRAction() {
+        commitActiveTextFieldIfNeeded()
+        guard let finalImg = renderFinalCroppedImage() else {
+            onComplete(.cancelled)
+            return
+        }
+        onComplete(.qrCode(finalImg))
+    }
+
+    private func performScrollingAction() {
+        commitActiveTextFieldIfNeeded()
+        onComplete(.startScrolling(globalRect(fromLocal: selectionRect)))
+    }
+
+    private func performRecordAction() {
+        commitActiveTextFieldIfNeeded()
+        onComplete(.startRecording(globalRect(fromLocal: selectionRect)))
+    }
+
+    private func resetToIdle() {
+        commitActiveTextFieldIfNeeded()
+        selectionRect = .zero
+        annotations.removeAll()
+        redoStack.removeAll()
+        nextCounterNumber = 1
+        activeTool = .none
+        state = .idle
+        hideToolbars()
+        needsDisplay = true
+    }
+
+    // MARK: - Helpers
+
+    private func renderFinalCroppedImage() -> CGImage? {
+        guard let cropped = ScreenCaptureService.cropSnapshot(snapshot, localAppKitRect: selectionRect) else {
+            return nil
+        }
+        return AnnotationRenderer.renderFinalImage(
+            baseImage: cropped,
+            selectionSize: selectionRect.size,
+            annotations: annotations
+        )
+    }
+
+    private func ensureMosaicCacheIfNeeded() {
+        let needsMosaic = (activeTool == .mosaic) || annotations.contains(where: { $0.tool == .mosaic })
+        guard needsMosaic else { return }
+        if cachedSelectionRectForMosaic != selectionRect {
+            cachedSelectionRectForMosaic = selectionRect
+            cachedSelectionBaseImage = ScreenCaptureService.cropSnapshot(snapshot, localAppKitRect: selectionRect)
+            if let base = cachedSelectionBaseImage {
+                cachedSelectionMosaicImage = AnnotationRenderer.makePixelatedImage(from: base, blockSize: 12 * snapshot.backingScaleFactor)
+            } else {
+                cachedSelectionMosaicImage = nil
+            }
+        }
+    }
+
+    private func globalRect(fromLocal local: CGRect) -> CGRect {
+        let origin = snapshot.screen.frame.origin
+        return CGRect(x: origin.x + local.origin.x, y: origin.y + local.origin.y, width: local.width, height: local.height)
+    }
+
+    private func updateHoveredWindow() {
+        if let match = localWindows.first(where: { $0.appKitFrame.contains(mouseLocation) }) {
+            hoveredWindowRect = match.appKitFrame
+        } else {
+            hoveredWindowRect = bounds
+        }
+    }
+
+    private func clampToBounds(_ pt: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(0, pt.x), bounds.width), y: min(max(0, pt.y), bounds.height))
+    }
+
+    private func handlePoint(_ handle: ResizeHandle, in rect: CGRect) -> CGPoint {
+        switch handle {
+        case .topLeft:     return CGPoint(x: rect.minX, y: rect.maxY)
+        case .top:         return CGPoint(x: rect.midX, y: rect.maxY)
+        case .topRight:    return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .right:       return CGPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight: return CGPoint(x: rect.maxX, y: rect.minY)
+        case .bottom:      return CGPoint(x: rect.midX, y: rect.minY)
+        case .bottomLeft:  return CGPoint(x: rect.minX, y: rect.minY)
+        case .left:        return CGPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+
+    private func hitTestResizeHandle(at pt: CGPoint) -> ResizeHandle? {
+        for handle in ResizeHandle.allCases {
+            let hp = handlePoint(handle, in: selectionRect)
+            if hypot(pt.x - hp.x, pt.y - hp.y) <= 9 {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    private func updateCursorForSelectedState(at pt: CGPoint) {
+        if activeTool != .none {
+            if selectionRect.contains(pt) {
+                (activeTool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            return
+        }
+        if let handle = hitTestResizeHandle(at: pt) {
+            switch handle {
+            case .left, .right: NSCursor.resizeLeftRight.set()
+            case .top, .bottom: NSCursor.resizeUpDown.set()
+            default: NSCursor.crosshair.set()
+            }
+        } else if selectionRect.contains(pt) {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.crosshair.set()
+        }
+    }
+
+    private func applyResize(handle: ResizeHandle, initial: CGRect, deltaX: CGFloat, deltaY: CGFloat) -> CGRect {
+        var minX = initial.minX
+        var maxX = initial.maxX
+        var minY = initial.minY
+        var maxY = initial.maxY
+
+        switch handle {
+        case .left:        minX += deltaX
+        case .right:       maxX += deltaX
+        case .top:         maxY += deltaY
+        case .bottom:      minY += deltaY
+        case .topLeft:     minX += deltaX; maxY += deltaY
+        case .topRight:    maxX += deltaX; maxY += deltaY
+        case .bottomLeft:  minX += deltaX; minY += deltaY
+        case .bottomRight: maxX += deltaX; minY += deltaY
+        }
+
+        let x1 = min(max(0, min(minX, maxX)), bounds.width)
+        let x2 = min(max(0, max(minX, maxX)), bounds.width)
+        let y1 = min(max(0, min(minY, maxY)), bounds.height)
+        let y2 = min(max(0, max(minY, maxY)), bounds.height)
+        return CGRect(x: x1, y: y1, width: max(12, x2 - x1), height: max(12, y2 - y1))
+    }
+}
+
+/// Simple closure-backed NSButton subclass for concise toolbar wiring.
+final class ActionButton: NSButton {
+    var onClick: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        target = self
+        action = #selector(handleClick)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleClick() {
+        onClick?()
+    }
+}
