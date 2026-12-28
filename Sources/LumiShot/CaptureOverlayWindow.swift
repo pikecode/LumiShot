@@ -58,7 +58,15 @@ public final class CaptureOverlayWindow: NSPanel {
 public final class CaptureSessionCoordinator {
     private var overlayWindows: [CaptureOverlayWindow] = []
     private var isActive = false
+    private var activeCompletion: ((CaptureOverlayResult) -> Void)?
+    private var screenChangeObserver: NSObjectProtocol?
     private(set) var sessionID = UUID()
+
+    deinit {
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     public func begin(mode: CaptureOverlayMode, previousRegion: CaptureRegion? = nil, onResult: @escaping (CaptureOverlayResult) -> Void) {
         guard !isActive else { return }
@@ -66,16 +74,18 @@ public final class CaptureSessionCoordinator {
 
         isActive = true
         sessionID = UUID()
+        let currentSessionID = sessionID
+        activeCompletion = onResult
         CapturePreviewPanel.dismissScreenshot()
+        startObservingScreenChanges()
 
         Task { [weak self] in
             do {
                 let (snapshots, detectedWindows) = try await ScreenCaptureService.shared.captureAllDisplaysAndWindows()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.isActive, self.sessionID == currentSessionID else { return }
                     guard !snapshots.isEmpty else {
-                        self.isActive = false
-                        onResult(.cancelled)
+                        self.finishSession(with: .cancelled)
                         return
                     }
 
@@ -88,8 +98,7 @@ public final class CaptureSessionCoordinator {
                             windows: detectedWindows,
                             mode: mode
                         ) { [weak self] result in
-                            self?.closeAllOverlays()
-                            onResult(result)
+                            self?.finishSession(with: result)
                         }
                         // Multi-display mutual exclusion: starting selection on one display clears others
                         win.overlayView?.onSelectionStarted = { [weak self, weak win] in
@@ -112,14 +121,14 @@ public final class CaptureSessionCoordinator {
                     for win in self.overlayWindows {
                         win.orderFrontRegardless()
                     }
+                    var primary = focusWindow ?? self.overlayWindows.first
                     if let previousRegion {
                         if let restored = self.overlayWindows.first(where: { $0.overlayView?.restoreSelection(previousRegion) == true }) {
-                            focusWindow = restored
+                            primary = restored
                         } else {
-                            focusWindow?.overlayView?.showToast(L10n.tr("显示器已变化，请重新框选", "Display changed. Select a new area."))
+                            primary?.overlayView?.showToast(L10n.tr("显示器已变化，请重新框选", "Display changed. Select a new area."))
                         }
                     }
-                    let primary = focusWindow ?? self.overlayWindows.first
                     primary?.makeKeyAndOrderFront(nil)
                     if let view = primary?.overlayView {
                         primary?.makeFirstResponder(view)
@@ -127,7 +136,8 @@ public final class CaptureSessionCoordinator {
                 }
             } catch {
                 await MainActor.run {
-                    self?.isActive = false
+                    guard let self, self.isActive, self.sessionID == currentSessionID else { return }
+                    self.closeAllOverlays()
                     let alert = NSAlert()
                     alert.messageText = L10n.tr("无法捕获屏幕", "Screen capture failed")
                     alert.informativeText = L10n.tr("屏幕捕获失败：\(error.localizedDescription)\n\n请确认已在系统设置中授予 LumiShot 屏幕录制权限。", "\(error.localizedDescription)\n\nCheck that LumiShot has screen recording access in System Settings.")
@@ -137,13 +147,45 @@ public final class CaptureSessionCoordinator {
                     if alert.runModal() == .alertFirstButtonReturn {
                         PermissionManager.openScreenRecordingSettings()
                     }
-                    onResult(.cancelled)
+                    let cb = self.activeCompletion
+                    self.activeCompletion = nil
+                    cb?(.cancelled)
                 }
             }
         }
     }
 
+    private func startObservingScreenChanges() {
+        stopObservingScreenChanges()
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                self.finishSession(with: .cancelled)
+                FloatingHUDToast.show(L10n.tr("显示器已变化，已取消当前截图", "Displays changed; capture canceled"), icon: "display.trianglebadge.exclamationmark")
+            }
+        }
+    }
+
+    private func stopObservingScreenChanges() {
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenChangeObserver = nil
+        }
+    }
+
+    private func finishSession(with result: CaptureOverlayResult) {
+        let cb = activeCompletion
+        activeCompletion = nil
+        closeAllOverlays()
+        cb?(result)
+    }
+
     public func closeAllOverlays() {
+        stopObservingScreenChanges()
         for win in overlayWindows {
             win.orderOut(nil)
             win.contentView = nil

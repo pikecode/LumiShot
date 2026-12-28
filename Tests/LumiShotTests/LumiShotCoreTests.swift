@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreMedia
 import ImageIO
 import UniformTypeIdentifiers
 import LumiShotCore
@@ -493,6 +494,79 @@ do {
     expect(img != nil && (img?.height ?? 0) >= 260, "Thread-safe ImageStitcher survives concurrent reads/writes cleanly")
     stitcher.reset()
     expect(stitcher.currentSize == .zero && stitcher.acceptedFrameCount == 0, "ImageStitcher reset clears state cleanly")
+}
+
+// 8. RecordingTimeline pause/resume on static screen & dual audio alignment
+do {
+    func t(_ sec: Double) -> CMTime { CMTime(seconds: sec, preferredTimescale: 600) }
+    var timeline = RecordingTimeline()
+
+    // Audio before first video frame is ignored
+    expect(timeline.nextPTS(for: .systemAudio, samplePTS: t(99.5)) == nil, "Session does not start on system audio")
+    expect(timeline.nextPTS(for: .microphone, samplePTS: t(99.8)) == nil, "Session does not start on microphone")
+
+    // First video frame starts session at t=0
+    let first = timeline.nextPTS(for: .video, samplePTS: t(100.0))
+    expect(first != nil && first!.startsSession && abs(first!.pts.seconds) < 0.0001, "First video frame starts session at 0s")
+    timeline.recordAppended(track: .video, adjustedPTS: first!.pts)
+
+    // System audio & mic write cleanly before pause
+    let preAudio = timeline.nextPTS(for: .systemAudio, samplePTS: t(105.0))
+    expect(preAudio != nil && !preAudio!.startsSession && abs(preAudio!.pts.seconds - 5.0) < 0.001, "Pre-pause system audio at 5.0s")
+    timeline.recordAppended(track: .systemAudio, adjustedPTS: preAudio!.pts)
+
+    let preMic = timeline.nextPTS(for: .microphone, samplePTS: t(105.1))
+    expect(preMic != nil && abs(preMic!.pts.seconds - 5.1) < 0.001, "Pre-pause mic audio at 5.1s")
+    timeline.recordAppended(track: .microphone, adjustedPTS: preMic!.pts)
+
+    // Pause for 10 seconds on a completely static screen (ZERO video frames arrive during pause!)
+    timeline.setPaused(true, at: t(105.2))
+    expect(timeline.nextPTS(for: .systemAudio, samplePTS: t(108.0)) == nil, "Audio dropped while paused")
+    expect(timeline.nextPTS(for: .video, samplePTS: t(110.0)) == nil, "Video dropped while paused")
+    timeline.setPaused(false, at: t(115.2))
+
+    // Stale pre-resume buffer is dropped
+    expect(timeline.nextPTS(for: .systemAudio, samplePTS: t(115.19)) == nil, "Stale pre-resume audio buffer dropped")
+
+    // Audio resumes immediately WITHOUT waiting for a new .complete video frame, with full 10s pause deducted
+    let postAudio = timeline.nextPTS(for: .systemAudio, samplePTS: t(115.25))
+    expect(postAudio != nil && abs(postAudio!.pts.seconds - 5.25) < 0.001, "System audio resumes immediately at 5.25s after 10s static pause")
+    timeline.recordAppended(track: .systemAudio, adjustedPTS: postAudio!.pts)
+
+    let postMic = timeline.nextPTS(for: .microphone, samplePTS: t(115.26))
+    expect(postMic != nil && abs(postMic!.pts.seconds - 5.26) < 0.001, "Mic audio resumes immediately at 5.26s after 10s static pause")
+    timeline.recordAppended(track: .microphone, adjustedPTS: postMic!.pts)
+
+    // Video changes 2 seconds later and aligns with audio
+    let postVideo = timeline.nextPTS(for: .video, samplePTS: t(117.2))
+    expect(postVideo != nil && abs(postVideo!.pts.seconds - 7.2) < 0.001, "Post-pause video aligns at 7.2s")
+    timeline.recordAppended(track: .video, adjustedPTS: postVideo!.pts)
+
+    // Strict per-track monotonic guard rejects duplicate/older PTS
+    expect(timeline.nextPTS(for: .video, samplePTS: t(117.2)) == nil, "Duplicate video PTS rejected")
+
+    // Second pause/resume cycle accumulates paused duration
+    timeline.setPaused(true, at: t(118.0))
+    timeline.setPaused(false, at: t(123.0))
+    let secondPost = timeline.nextPTS(for: .microphone, samplePTS: t(123.5))
+    expect(secondPost != nil && abs(secondPost!.pts.seconds - 8.5) < 0.001, "Multiple pause cycles accumulate 15s total pause")
+
+    // Pause before session starts does not pollute totalPausedDuration
+    var fresh = RecordingTimeline()
+    fresh.setPaused(true, at: t(10.0))
+    fresh.setPaused(false, at: t(20.0))
+    let freshStart = fresh.nextPTS(for: .video, samplePTS: t(25.0))
+    expect(freshStart != nil && abs(freshStart!.pts.seconds) < 0.0001 && fresh.totalPausedDuration == .zero, "Pause before first frame keeps session start at 0s")
+}
+
+// 9. VideoToGIFConverter.Clip formattedLimit truncation
+do {
+    let tricky = 4.1239
+    let formatted = VideoToGIFConverter.Clip.formattedLimit(tricky)
+    expect(formatted == "4.123", "Clip.formattedLimit truncates down instead of rounding up (got \(formatted))")
+    expect(VideoToGIFConverter.Clip(start: 0, end: Double(formatted)!, duration: tricky) != nil, "Formatted limit is always accepted by Clip.init")
+    expect(VideoToGIFConverter.Clip.formattedLimit(30.0) == "30", "Whole seconds drop trailing zeros")
+    expect(VideoToGIFConverter.Clip.formattedLimit(12.5001) == "12.5", "Trailing fractional zeros trimmed cleanly")
 }
 
 print("\nSummary: \(passedCount) passed, \(failedCount) failed.")

@@ -117,6 +117,17 @@ public enum VideoToGIFConverter {
             self.start = start
             self.end = end
         }
+
+        /// Formats a duration bound by truncating down to milliseconds so the displayed value never exceeds `duration`.
+        public static func formattedLimit(_ seconds: Double) -> String {
+            guard seconds.isFinite, seconds > 0 else { return "0" }
+            let truncated = floor(seconds * 1000) / 1000
+            var text = String(format: "%.3f", truncated)
+            while text.contains(".") && (text.hasSuffix("0") || text.hasSuffix(".")) {
+                text.removeLast()
+            }
+            return text
+        }
     }
 
     public struct ConversionResult: Sendable {

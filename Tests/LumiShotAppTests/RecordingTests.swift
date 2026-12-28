@@ -1,7 +1,9 @@
 import XCTest
+import AppKit
 import AVFoundation
 import ImageIO
 import LumiShotCore
+@testable import LumiShot
 
 final class RecordingTests: XCTestCase {
     func testMetersForBothPCMFormats() throws {
@@ -97,5 +99,27 @@ extension RecordingTests {
         let second = try await VideoToGIFConverter.convert(mp4URL: url, clip: clip)
         XCTAssertNotEqual(second.url, result.url)
         XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testScreenshotPromiseWritesToExistingPlaceholder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let targetURL = dir.appendingPathComponent("placeholder.png")
+        // Simulate receiving app / Finder pre-creating an empty file at destination URL
+        try Data().write(to: targetURL)
+
+        let payload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let promise = ScreenshotPromise(png: payload)
+        let exp = expectation(description: "promise write")
+        var writeError: Error?
+        promise.filePromiseProvider(promise, writePromiseTo: targetURL) { err in
+            writeError = err
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2)
+        XCTAssertNil(writeError)
+        XCTAssertEqual(try Data(contentsOf: targetURL), payload)
     }
 }

@@ -31,11 +31,14 @@ public final class ScreenRecorderController: NSObject {
     private var durationTimer: Timer?
 
     private var isStarting = false
+    private var pendingCancelStart = false
+    private var startTask: Task<Void, Never>?
     private var isPaused = false
     private var elapsedSeconds: TimeInterval = 0
     private var lastTickDate: Date?
     private var finishingTask: Task<Void, Never>?
     public var isFinishing: Bool { finishingTask != nil }
+    public var hasActiveSession: Bool { isRecording || isStarting || finishingTask != nil }
     private var currentFormat: VideoSaveFormat = .mp4
 
     private override init() {
@@ -43,8 +46,21 @@ public final class ScreenRecorderController: NSObject {
     }
 
     private enum Target: Equatable {
-        case region, fullscreen
+        case region(CGDirectDisplayID)
+        case fullscreen(CGDirectDisplayID)
         case window(CGWindowID, pid_t)
+
+        var isRegion: Bool {
+            if case .region = self { return true }
+            return false
+        }
+
+        var supportsOverlayEffects: Bool {
+            switch self {
+            case .region, .fullscreen: return true
+            case .window: return false
+            }
+        }
     }
 
     func chooseWindow() {
@@ -91,17 +107,19 @@ public final class ScreenRecorderController: NSObject {
     }
 
     public func startRegionRecording(appKitRect: CGRect) {
-        startRecording(regionAppKitRect: appKitRect)
+        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main else { return }
+        startRecording(regionAppKitRect: appKitRect, target: .region(ScreenCoordinateConverter.displayID(for: screen)))
     }
 
     public func startFullscreenRecording() {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
         guard let s = screen else { return }
-        startRecording(regionAppKitRect: s.frame, target: .fullscreen)
+        startRecording(regionAppKitRect: s.frame, target: .fullscreen(ScreenCoordinateConverter.displayID(for: s)))
     }
 
-    private func startRecording(regionAppKitRect: CGRect, target: Target = .region) {
+    private func startRecording(regionAppKitRect: CGRect, target: Target) {
         guard !isFinishing else {
             FloatingHUDToast.show(L10n.tr("正在保存上一段录屏", "Saving the previous recording"), icon: "hourglass")
             return
@@ -111,19 +129,33 @@ public final class ScreenRecorderController: NSObject {
 
         CapturePreviewPanel.dismissScreenshot()
         isStarting = true
+        pendingCancelStart = false
         let settings = AppSettingsStore.shared
         currentFormat = settings.videoFormat
         let ext = currentFormat.rawValue
         let outURL = settings.defaultFileURL(prefix: "LumiShot_Rec", ext: ext)
 
         let proceed: (Bool) -> Void = { [weak self] enableMic in
-            self?.startCountdownIfNeeded(regionAppKitRect: regionAppKitRect, target: target,
-                                          outputURL: outURL, enableMic: enableMic)
+            guard let self else { return }
+            if self.pendingCancelStart {
+                self.isStarting = false
+                self.pendingCancelStart = false
+                self.cleanupUI()
+                return
+            }
+            self.startCountdownIfNeeded(regionAppKitRect: regionAppKitRect, target: target,
+                                        outputURL: outURL, enableMic: enableMic)
         }
         if settings.recordMicrophone && currentFormat.supportsMicrophone {
             PermissionManager.requestMicrophonePermission { [weak self] granted in
+                guard let self else { return }
+                if self.pendingCancelStart {
+                    self.isStarting = false
+                    self.pendingCancelStart = false
+                    return
+                }
                 guard granted || PermissionManager.confirmRecordingWithoutMicrophone() else {
-                    self?.isStarting = false
+                    self.isStarting = false
                     return
                 }
                 proceed(granted)
@@ -140,7 +172,7 @@ public final class ScreenRecorderController: NSObject {
         }
 
         if AppSettingsStore.shared.recordingCountdown {
-            if target == .region {
+            if target.isRegion {
                 let border = RegionBorderWindow(targetAppKitRect: regionAppKitRect, borderColor: .systemRed)
                 border.orderFrontRegardless()
                 borderWindow = border
@@ -150,12 +182,16 @@ public final class ScreenRecorderController: NSObject {
             countdown.runCountdown(from: 3) { [weak self] completed in
                 guard let self else { return }
                 self.countdownPanel = nil
-                if completed {
+                if completed && !self.pendingCancelStart {
                     proceedToCapture()
                 } else {
+                    let wasQuitting = self.pendingCancelStart
                     self.isStarting = false
+                    self.pendingCancelStart = false
                     self.cleanupUI()
-                    FloatingHUDToast.show(L10n.tr("已取消录屏", "Recording canceled"), icon: "xmark.circle")
+                    if !wasQuitting {
+                        FloatingHUDToast.show(L10n.tr("已取消录屏", "Recording canceled"), icon: "xmark.circle")
+                    }
                 }
             }
         } else {
@@ -170,18 +206,40 @@ public final class ScreenRecorderController: NSObject {
         enableMic: Bool
     ) {
         let settings = AppSettingsStore.shared
-        let targetCenter = CGPoint(x: regionAppKitRect.midX, y: regionAppKitRect.midY)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(targetCenter) }) ?? NSScreen.main else {
+        let expectedDisplayID: CGDirectDisplayID?
+        let screen: NSScreen?
+        switch target {
+        case .region(let id), .fullscreen(let id):
+            expectedDisplayID = id
+            screen = NSScreen.screens.first(where: { ScreenCoordinateConverter.displayID(for: $0) == id })
+        case .window:
+            expectedDisplayID = nil
+            let targetCenter = CGPoint(x: regionAppKitRect.midX, y: regionAppKitRect.midY)
+            screen = NSScreen.screens.first(where: { $0.frame.contains(targetCenter) }) ?? NSScreen.main
+        }
+        if expectedDisplayID != nil, screen == nil {
             isStarting = false
+            pendingCancelStart = false
+            cleanupUI()
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("启动录屏失败", "Could not start recording")
+            alert.informativeText = L10n.tr("目标显示器已断开，请重新选择录屏区域。", "The target display was disconnected. Please select a recording area again.")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
+        guard let screen else {
+            isStarting = false
+            pendingCancelStart = false
             cleanupUI()
             return
         }
-        let displayID = ScreenCoordinateConverter.displayID(for: screen)
+        let displayID = expectedDisplayID ?? ScreenCoordinateConverter.displayID(for: screen)
         let screenFrame = screen.frame
 
         // Show border & HUD before building SCContentFilter so we can cleanly exclude ONLY our control chrome
         // (leaving RecordingOverlayEffects click ripples & keystroke pills visible in the recording!)
-        if target == .region && borderWindow == nil {
+        if target.isRegion && borderWindow == nil {
             let border = RegionBorderWindow(targetAppKitRect: regionAppKitRect, borderColor: .systemRed)
             border.orderFrontRegardless()
             borderWindow = border
@@ -193,9 +251,12 @@ public final class ScreenRecorderController: NSObject {
         if let wid = hudPanel?.windowNumber, wid > 0 { chromeWindowIDs.insert(CGWindowID(wid)) }
         let excludedIDsSnapshot = chromeWindowIDs
 
-        Task {
+        startTask = Task {
+            defer { self.startTask = nil }
+            var startedStream: SCStream?
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard !self.pendingCancelStart else { throw CancellationError() }
                 let config = SCStreamConfiguration()
                 let filter: SCContentFilter
                 let cropW: CGFloat
@@ -226,6 +287,9 @@ public final class ScreenRecorderController: NSObject {
                     let localTopY = max(0, screenFrame.maxY - regionAppKitRect.maxY)
                     cropW = min(regionAppKitRect.width, screenFrame.width - localX)
                     cropH = min(regionAppKitRect.height, screenFrame.height - localTopY)
+                    guard cropW >= 8, cropH >= 8 else {
+                        throw NSError(domain: "LumiShot", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("录屏区域无效或已超出显示器范围", "Recording area is outside the display bounds")])
+                    }
                     scale = screen.backingScaleFactor
                     config.sourceRect = CGRect(x: localX, y: localTopY, width: cropW, height: cropH)
                 }
@@ -299,35 +363,41 @@ public final class ScreenRecorderController: NSObject {
                     try scStream.addStreamOutput(handler, type: .microphone, sampleHandlerQueue: micQueue)
                 }
 
+                guard !self.pendingCancelStart else { throw CancellationError() }
                 try await scStream.startCapture()
+                startedStream = scStream
+                guard !self.pendingCancelStart else { throw CancellationError() }
 
-                await MainActor.run {
-                    self.stream = scStream
-                    self.isStarting = false
-                    self.isRecording = true
-                    self.isPaused = false
-                    self.elapsedSeconds = 0
-                    self.lastTickDate = Date()
-                    self.onRecordingStateChanged?(true)
-                    self.onRecordingTimeUpdated?("00:00")
-                    self.startDurationTimer()
-                    if settings.playCaptureSound {
-                        NSSound(named: NSSound.Name("Pop"))?.play()
-                    }
-                    if (target == .region || target == .fullscreen) && (settings.showClicksInRecording || settings.showKeystrokesInRecording) {
-                        RecordingOverlayEffects.shared.start(
-                            in: regionAppKitRect,
-                            showClicks: settings.showClicksInRecording,
-                            showKeystrokes: settings.showKeystrokesInRecording
-                        )
-                    }
+                self.stream = scStream
+                self.isStarting = false
+                self.isRecording = true
+                self.isPaused = false
+                self.elapsedSeconds = 0
+                self.lastTickDate = Date()
+                self.onRecordingStateChanged?(true)
+                self.onRecordingTimeUpdated?("00:00")
+                self.startDurationTimer()
+                if settings.playCaptureSound {
+                    NSSound(named: NSSound.Name("Pop"))?.play()
+                }
+                if target.supportsOverlayEffects && (settings.showClicksInRecording || settings.showKeystrokesInRecording) {
+                    RecordingOverlayEffects.shared.start(
+                        in: regionAppKitRect,
+                        showClicks: settings.showClicksInRecording,
+                        showKeystrokes: settings.showKeystrokesInRecording
+                    )
                 }
             } catch {
+                if let startedStream {
+                    try? await startedStream.stopCapture()
+                }
                 _ = await outputHandler?.finish(discard: true)
                 outputHandler = nil
-                await MainActor.run {
-                    self.isStarting = false
-                    self.cleanupUI()
+                let wasCanceled = self.pendingCancelStart || error is CancellationError
+                self.isStarting = false
+                self.pendingCancelStart = false
+                self.cleanupUI()
+                if !wasCanceled {
                     let alert = NSAlert()
                     alert.messageText = L10n.tr("启动录屏失败", "Could not start recording")
                     alert.informativeText = error.localizedDescription
@@ -516,20 +586,40 @@ public final class ScreenRecorderController: NSObject {
         }
     }
 
-    public func stopRecording(discard: Bool = false) {
+    public func stopRecording(discard: Bool = false, presentPreview: Bool = true) {
+        if isStarting && !isRecording {
+            pendingCancelStart = true
+            countdownPanel?.cancel()
+            countdownPanel = nil
+            if startTask == nil {
+                isStarting = false
+                pendingCancelStart = false
+                cleanupUI()
+                if discard {
+                    FloatingHUDToast.show(L10n.tr("已取消录屏", "Recording canceled"), icon: "xmark.circle")
+                }
+            }
+            return
+        }
         guard isRecording, finishingTask == nil else { return }
         finishingTask = Task {
             defer { finishingTask = nil }
-            await finishRecording(discard: discard)
+            await finishRecording(discard: discard, presentPreview: presentPreview)
         }
     }
 
-    public func stopRecordingAndWait(discard: Bool = false) async {
-        stopRecording(discard: discard)
+    public func stopRecordingAndWait(discard: Bool = false, presentPreview: Bool = true) async {
+        if isStarting && !isRecording {
+            pendingCancelStart = true
+            countdownPanel?.cancel()
+            countdownPanel = nil
+            await startTask?.value
+        }
+        stopRecording(discard: discard, presentPreview: presentPreview)
         await finishingTask?.value
     }
 
-    private func finishRecording(discard: Bool) async {
+    private func finishRecording(discard: Bool, presentPreview: Bool = true) async {
         isRecording = false
         onRecordingStateChanged?(false)
         durationTimer?.invalidate()
@@ -553,6 +643,7 @@ public final class ScreenRecorderController: NSObject {
         }
         if let handler = activeHandler {
             let savedURL = await handler.finish(discard: discard)
+            guard presentPreview else { return }
             if discard {
                 FloatingHUDToast.show(L10n.tr("已取消录屏", "Recording discarded"), icon: "xmark.circle")
             } else if let url = savedURL {
@@ -703,14 +794,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
     private var micLevel = AudioLevel()
     private var audioInput: AVAssetWriterInput?
     private var micInput: AVAssetWriterInput?
-    private var sessionStarted = false
-    private var firstPTS: CMTime = .invalid
-    private var isPaused = false
-    private var pauseStartPTS: CMTime = .invalid
-    private var totalPausedDuration: CMTime = .zero
-    private var lastVideoPTS: CMTime = .invalid
-    private var lastAudioPTS: CMTime = .invalid
-    private var lastMicPTS: CMTime = .invalid
+    private var timeline = RecordingTimeline()
     private var isFinished = false
 
     // Streaming GIF writer (writes frames directly to CGImageDestination with accurate variable PTS delays + autoreleasepool)
@@ -798,8 +882,9 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
     }
 
     func setPaused(_ paused: Bool) {
+        let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
         lock.withLock {
-            isPaused = paused
+            timeline.setPaused(paused, at: hostTime)
             systemLevel = AudioLevel()
             micLevel = AudioLevel()
             gifWriter?.setPaused(paused)
@@ -826,7 +911,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
         guard !isFinished else { return }
 
         if format == .gif {
-            guard type == .screen, !isPaused, let gifWriter, !gifWriter.isFull,
+            guard type == .screen, !timeline.isPaused, let gifWriter, !gifWriter.isFull,
                   let statusRaw = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first?[.status] as? Int,
                   SCFrameStatus(rawValue: statusRaw) == .complete,
                   let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -855,58 +940,44 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
             }
         }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid else { return }
-
-        if isPaused {
-            if type == .screen, !pauseStartPTS.isValid {
-                pauseStartPTS = pts
-            }
-            return
-        } else if pauseStartPTS.isValid {
-            // Anchor pause duration strictly to video PTS so audio/video pause offsets stay aligned
-            guard type == .screen else { return }
-            let delta = CMTimeSubtract(pts, pauseStartPTS)
-            if delta.isValid && delta > .zero {
-                totalPausedDuration = CMTimeAdd(totalPausedDuration, delta)
-            }
-            pauseStartPTS = .invalid
-        }
-
-        if !sessionStarted {
-            // Start session on the first video frame so video begins immediately at t=0
-            guard type == .screen else { return }
-            firstPTS = pts
-            writer.startSession(atSourceTime: .zero)
-            sessionStarted = true
-        }
-
-        let adjustedPTS = CMTimeSubtract(CMTimeSubtract(pts, firstPTS), totalPausedDuration)
-        guard adjustedPTS >= .zero else { return }
-
-        // Enforce strict per-track monotonic PTS to prevent AVAssetWriter from entering .failed state
+        let track: RecordingTimeline.Track
         if type == .screen {
-            if lastVideoPTS.isValid && adjustedPTS <= lastVideoPTS { return }
+            track = .video
+        } else if type == .audio {
+            track = .systemAudio
+        } else if #available(macOS 15.0, *), type == .microphone {
+            track = .microphone
+        } else {
+            return
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let next = timeline.nextPTS(for: track, samplePTS: pts) else { return }
+        if next.startsSession {
+            writer.startSession(atSourceTime: .zero)
+        }
+        let adjustedPTS = next.pts
+
+        switch track {
+        case .video:
             guard let vIn = videoInput, vIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
             if vIn.append(retimed) {
-                lastVideoPTS = adjustedPTS
+                timeline.recordAppended(track: .video, adjustedPTS: adjustedPTS)
             }
-        } else if type == .audio {
-            if lastAudioPTS.isValid && adjustedPTS <= lastAudioPTS { return }
+        case .systemAudio:
             guard let aIn = audioInput, aIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
             if aIn.append(retimed) {
                 systemLevel.append(sampleBuffer)
-                lastAudioPTS = adjustedPTS
+                timeline.recordAppended(track: .systemAudio, adjustedPTS: adjustedPTS)
             }
-        } else if #available(macOS 15.0, *), type == .microphone {
-            if lastMicPTS.isValid && adjustedPTS <= lastMicPTS { return }
+        case .microphone:
             guard let mIn = micInput, mIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
             if mIn.append(retimed) {
                 micLevel.append(sampleBuffer)
-                lastMicPTS = adjustedPTS
+                timeline.recordAppended(track: .microphone, adjustedPTS: adjustedPTS)
             }
         }
     }
@@ -916,7 +987,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
             isFinished = true
             let gif = gifWriter
             gifWriter = nil
-            return (gif, assetWriter, sessionStarted)
+            return (gif, assetWriter, timeline.sessionStarted)
         }
     }
 
@@ -939,13 +1010,17 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
         } else {
             guard let writer, started else {
                 writer?.cancelWriting()
+                try? FileManager.default.removeItem(at: output.workingURL)
                 return nil
             }
             videoInput?.markAsFinished()
             audioInput?.markAsFinished()
             micInput?.markAsFinished()
             await writer.finishWriting()
-            guard writer.status == .completed else { return nil }
+            guard writer.status == .completed else {
+                try? FileManager.default.removeItem(at: output.workingURL)
+                return nil
+            }
         }
         // 编码已成功，改名失败时仍保留可播放的文件。
         do {

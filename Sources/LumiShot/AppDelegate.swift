@@ -69,11 +69,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let recorder = ScreenRecorderController.shared
-        guard recorder.isRecording || recorder.isFinishing || captureActions.wait(timeout: .now()) == .timedOut else {
+        guard recorder.hasActiveSession || captureActions.wait(timeout: .now()) == .timedOut else {
             return .terminateNow
         }
         Task { @MainActor in
-            await recorder.stopRecordingAndWait()
+            await recorder.stopRecordingAndWait(presentPreview: false)
             captureActions.notify(queue: .main) {
                 NSApp.reply(toApplicationShouldTerminate: true)
             }

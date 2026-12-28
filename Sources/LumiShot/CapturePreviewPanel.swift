@@ -14,6 +14,7 @@ final class CapturePreviewPanel: NSPanel {
     private var recordingURL: URL?
     private var dismissTimer: Timer?
     private var isMouseHovering = false
+    private var isDragging = false
     private var infoLabel: NSTextField?
     private var dragThumbView: DraggableFileThumbView?
     private var convertGIFButton: ActionButton?
@@ -70,11 +71,12 @@ final class CapturePreviewPanel: NSPanel {
         bg.layer?.borderWidth = 0.8
         bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         bg.onHoverChanged = { [weak self] hovering in
-            self?.isMouseHovering = hovering
-            if hovering {
-                self?.dismissTimer?.invalidate()
+            guard let self else { return }
+            self.isMouseHovering = hovering
+            if hovering || self.isDragging {
+                self.dismissTimer?.invalidate()
             } else {
-                self?.scheduleDismiss(after: 6.0)
+                self.scheduleDismiss(after: 6.0)
             }
         }
 
@@ -111,6 +113,15 @@ final class CapturePreviewPanel: NSPanel {
             info = "\(image.width) × \(image.height) px · " + (url?.lastPathComponent ?? L10n.tr("已复制到剪贴板", "Copied to clipboard"))
         }
         dragView.setAccessibilityLabel(L10n.tr("拖拽分享预览", "Drag preview to share"))
+        dragView.onDraggingChanged = { [weak self] dragging in
+            guard let self else { return }
+            self.isDragging = dragging
+            if dragging {
+                self.dismissTimer?.invalidate()
+            } else if !self.isMouseHovering {
+                self.scheduleDismiss(after: self.recordingURL == nil ? 6 : 12)
+            }
+        }
         dragView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             dragView.heightAnchor.constraint(equalToConstant: 112),
@@ -197,10 +208,11 @@ final class CapturePreviewPanel: NSPanel {
     private func chooseClip(duration: Double) -> VideoToGIFConverter.Clip? {
         let alert = NSAlert()
         alert.messageText = L10n.tr("导出 GIF 片段", "Export GIF Clip")
-        let total = String(format: "%.3f", duration)
+        let total = VideoToGIFConverter.Clip.formattedLimit(duration)
+        let defaultEnd = VideoToGIFConverter.Clip.formattedLimit(min(duration, VideoToGIFConverter.maxClipSeconds))
         alert.informativeText = L10n.tr("视频长 \(total) 秒。输入起止秒数，最长 30 秒。", "Duration \(total) s. Enter start and end times, up to 30 seconds.")
         let start = NSTextField(string: "0")
-        let end = NSTextField(string: String(min(duration, VideoToGIFConverter.maxClipSeconds)))
+        let end = NSTextField(string: defaultEnd)
         let from = L10n.tr("开始", "Start")
         let to = L10n.tr("结束", "End")
         start.setAccessibilityLabel(from)
@@ -298,10 +310,10 @@ final class CapturePreviewPanel: NSPanel {
 
     private func scheduleDismiss(after seconds: TimeInterval) {
         dismissTimer?.invalidate()
-        if convertGIFButton?.isEnabled == false && convertGIFButton?.isHidden == false { return }
+        if isDragging || (convertGIFButton?.isEnabled == false && convertGIFButton?.isHidden == false) { return }
         dismissTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isMouseHovering else { return }
+                guard let self, !self.isMouseHovering, !self.isDragging else { return }
                 self.closeNow()
             }
         }
@@ -336,6 +348,7 @@ private final class HoverTrackingEffectView: NSVisualEffectView {
 private final class DraggableFileThumbView: NSView, NSDraggingSource {
     private var writer: NSPasteboardWriting
     private var image: NSImage
+    var onDraggingChanged: ((Bool) -> Void)?
 
     init(writer: NSPasteboardWriting, image: NSImage) {
         self.writer = writer
@@ -376,11 +389,16 @@ private final class DraggableFileThumbView: NSView, NSDraggingSource {
     override func mouseDragged(with event: NSEvent) {
         let item = NSDraggingItem(pasteboardWriter: writer)
         item.setDraggingFrame(bounds, contents: image)
+        onDraggingChanged?(true)
         beginDraggingSession(with: [item], event: event, source: self)
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDraggingChanged?(false)
     }
 }
 
@@ -411,7 +429,7 @@ final class ScreenshotPromise: NSFilePromiseProvider, NSFilePromiseProviderDeleg
 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
         do {
-            try png.write(to: url, options: .withoutOverwriting)
+            try png.write(to: url, options: .atomic)
             completionHandler(nil)
         } catch {
             completionHandler(error)

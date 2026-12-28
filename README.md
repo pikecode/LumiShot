@@ -190,7 +190,7 @@ swift test
 
 ## 贡献与反馈
 
-请先阅读[开发实施计划](docs/plans/2026-12-28-lumishot.md)和[贡献指南](CONTRIBUTING.md)。普通问题可提交到 [GitHub Issues](https://github.com/pikecode/LumiShot/issues)，涉及敏感数据的问题请遵循[安全反馈说明](SECURITY.md)。
+请先阅读[贡献指南](CONTRIBUTING.md)。普通问题可提交到 [GitHub Issues](https://github.com/pikecode/LumiShot/issues)，涉及敏感数据的问题请遵循[安全反馈说明](SECURITY.md)。
 
 ## 开源协议
 

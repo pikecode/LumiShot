@@ -17,7 +17,7 @@ swift build -c release --product LumiShot
 git diff --check
 ```
 
-没有图形会话时部分窗口测试会跳过。发布前请在真实桌面完成[计划](docs/plans/2026-12-28-lumishot.md)中的真机验收。
+没有图形会话时部分窗口测试会跳过。发布前请在真实桌面完成截图、录屏、多屏缩放与权限交互的真机验收。
 
 ## 发布检查
 

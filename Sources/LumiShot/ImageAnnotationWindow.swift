@@ -6,7 +6,8 @@ final class ImageAnnotationWindow: NSWindow, NSWindowDelegate {
     private static var openWindows: [ImageAnnotationWindow] = []
 
     static func present(cgImage: CGImage) {
-        guard let screen = NSScreen.main else { return }
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
         let window = ImageAnnotationWindow(cgImage: cgImage, screen: screen)
         openWindows.append(window)
         NSApp.activate(ignoringOtherApps: true)
