@@ -110,17 +110,34 @@ cat > "$CONTENTS/Info.plist" <<EOF
 EOF
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+AUTO_SELECTED_IDENTITY=false
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  # Prefer Developer ID -> local LumiShot cert -> Apple Development -> ad-hoc fallback
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application|LumiShot Local Dev|Apple Development/ {print $2; exit}' || true)"
+  AUTO_SELECTED_IDENTITY=true
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if [[ "$CREATE_DMG" == "true" ]]; then
+    # For distributable DMGs, only auto-select a Developer ID certificate; avoid personal Apple Development certs
+    SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | awk -F'"' '/Developer ID Application/ {print $2; exit}' || true)"
+  else
+    for pattern in "Developer ID Application" "LumiShot Local Dev" "Apple Development"; do
+      SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | awk -F'"' -v pat="$pattern" '$0 ~ pat {print $2; exit}' || true)"
+      [[ -n "$SIGN_IDENTITY" ]] && break
+    done
+  fi
 fi
 
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   echo "==> Code signing with identity: $SIGN_IDENTITY"
   codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE" 2>/dev/null \
     || codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  if [[ "$AUTO_SELECTED_IDENTITY" == "true" ]]; then
+    ASSESS_OUT="$(spctl --assess --type execute --verbose=4 "$APP_BUNDLE" 2>&1 || true)"
+    if [[ "$ASSESS_OUT" == *"CSSMERR_TP_CERT_REVOKED"* || "$ASSESS_OUT" == *"CSSMERR_TP_CERT_EXPIRED"* ]]; then
+      echo "==> Warning: Auto-selected certificate is revoked or expired; falling back to ad-hoc signing..."
+      codesign --force --deep --sign - "$APP_BUNDLE"
+    fi
+  fi
 else
-  echo "==> Ad-hoc code signing (no local signing certificate found)..."
+  echo "==> Ad-hoc code signing..."
   codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 echo "==> Designated requirement:"
