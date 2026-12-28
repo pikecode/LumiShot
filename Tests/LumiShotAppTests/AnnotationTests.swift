@@ -120,4 +120,30 @@ final class AnnotationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(win.frame.width, 680)
     }
 
+    @MainActor
+    func testPinWindowClosesViaButtonEscAndCmdW() throws {
+        _ = try display()
+        let img = try image(width: 240, height: 160)
+
+        var closedCount = 0
+        let w1 = PinWindow(cgImage: img, frame: CGRect(x: 100, y: 100, width: 240, height: 160)) { _ in closedCount += 1 }
+        let closeBtn = try XCTUnwrap(w1.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+        closeBtn.performClick(nil)
+        XCTAssertEqual(closedCount, 1)
+
+        let w2 = PinWindow(cgImage: img, frame: CGRect(x: 100, y: 100, width: 240, height: 160)) { _ in closedCount += 1 }
+        let esc = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53))
+        w2.keyDown(with: esc)
+        XCTAssertEqual(closedCount, 2)
+
+        let w3 = PinWindow(cgImage: img, frame: CGRect(x: 100, y: 100, width: 240, height: 160)) { _ in closedCount += 1 }
+        let cmdW = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w",
+            isARepeat: false, keyCode: 13))
+        XCTAssertTrue(w3.performKeyEquivalent(with: cmdW))
+        XCTAssertEqual(closedCount, 3)
+    }
+
 }

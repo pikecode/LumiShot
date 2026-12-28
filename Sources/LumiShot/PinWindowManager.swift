@@ -39,6 +39,9 @@ public final class PinWindow: NSPanel {
         imageView.onDoubleClick = { [weak self] in
             self?.copyImage()
         }
+        imageView.onCloseClicked = { [weak self] in
+            self?.closePin()
+        }
         imageView.onScrollZoom = { [weak self] delta, optionPressed in
             guard let self else { return }
             if optionPressed {
@@ -52,33 +55,44 @@ public final class PinWindow: NSPanel {
         }
     }
 
+    public override func cancelOperation(_ sender: Any?) {
+        closePin()
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c":
+                copyImage()
+                return true
+            case "w":
+                closePin()
+                return true
+            case "e":
+                annotateImage()
+                return true
+            case "s":
+                saveImage()
+                return true
+            case "0":
+                resetSizeAndOpacity()
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     public override func keyDown(with event: NSEvent) {
         // ESC -> close pin
         if event.keyCode == 53 {
             closePin()
             return
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command) {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c":
-                copyImage()
-                return
-            case "w":
-                closePin()
-                return
-            case "e":
-                annotateImage()
-                return
-            case "s":
-                saveImage()
-                return
-            case "0":
-                resetSizeAndOpacity()
-                return
-            default:
-                break
-            }
+        if performKeyEquivalent(with: event) {
+            return
         }
         super.keyDown(with: event)
     }
@@ -242,14 +256,58 @@ public final class PinWindow: NSPanel {
     }
 }
 
+private final class PinCloseButton: NSButton {
+    var onClick: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        isBordered = false
+        title = ""
+        toolTip = L10n.tr("关闭贴图 (ESC / ⌘W)", "Close Pin (Esc / ⌘W)")
+        setAccessibilityLabel(L10n.tr("关闭贴图", "Close Pin"))
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 0.8
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+        if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.tr("关闭贴图", "Close Pin")) {
+            image = sym.withSymbolConfiguration(.init(pointSize: 10, weight: .bold)) ?? sym
+        }
+        contentTintColor = .white
+        target = self
+        action = #selector(handleClick)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 22),
+            heightAnchor.constraint(equalToConstant: 22)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleClick() {
+        onClick?()
+    }
+}
+
 private final class PinContentView: NSView {
     private let cgImage: CGImage
+    private let closeButton = PinCloseButton()
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
 
     var onDoubleClick: (() -> Void)?
+    var onCloseClicked: (() -> Void)?
     var onScrollZoom: ((CGFloat, Bool) -> Void)?
     var contextMenuProvider: (() -> NSMenu?)?
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(cgImage: CGImage, frame: NSRect) {
         self.cgImage = cgImage
@@ -257,6 +315,16 @@ private final class PinContentView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.masksToBounds = true
+
+        closeButton.isHidden = true
+        closeButton.onClick = { [weak self] in
+            self?.onCloseClicked?()
+        }
+        addSubview(closeButton)
+        NSLayoutConstraint.activate([
+            closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+        ])
     }
 
     required init?(coder: NSCoder) {
@@ -273,15 +341,20 @@ private final class PinContentView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        closeButton.isHidden = false
         needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        closeButton.isHidden = true
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKey()
+        window?.makeFirstResponder(self)
         if event.clickCount == 2 {
             onDoubleClick?()
             return
@@ -326,8 +399,11 @@ public final class PinWindowManager {
             self?.windows.removeAll(where: { $0 === closed })
         }
         windows.append(win)
-        win.orderFrontRegardless()
-        win.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        if let content = win.contentView {
+            win.makeFirstResponder(content)
+        }
     }
 
     public func pinFromClipboard() {
