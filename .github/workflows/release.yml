@@ -31,13 +31,22 @@ jobs:
 
       - name: Resolve release version & tag
         id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           FILE_VER="$(tr -d '[:space:]' < VERSION)"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            RAW_TAG="${{ github.event.inputs.tag }}"
-            TAG="${RAW_TAG:-v${FILE_VER}}"
+            TAG="${INPUT_TAG:-v${FILE_VER}}"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$FILE_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$TAG" != "v$FILE_VER" ]]; then
+            echo "::error::发布标签必须与 VERSION 中的版本号一致"
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG" && [[ "$(git rev-list -n 1 "$TAG")" != "$GITHUB_SHA" ]]; then
+            echo "::error::已有标签指向其他提交"
+            exit 1
           fi
           CLEAN_VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -46,6 +55,9 @@ jobs:
 
       - name: Run core self-tests
         run: swift run LumiShotSelfTest
+
+      - name: 运行截图与标注窗口测试
+        run: swift test
 
       - name: Build Universal App, DMG & SHA256
         env:
@@ -73,36 +85,33 @@ jobs:
           DMG_FILE="$(ls dist/LumiShot-${APP_VERSION}-universal.dmg | head -n 1)"
           SHA_FILE="${DMG_FILE}.sha256"
 
-          # Extract section for current tag from CHANGELOG.md (fallback to summary if not found)
+          (cd dist && shasum -a 256 -c "$(basename "$SHA_FILE")")
           CHANGELOG_SECTION="$(awk -v tag="$TAG" '
-            $0 ~ "^## \\[" tag "\\]" { found=1; next }
-            found && /^## \[/ { exit }
+            $1 == "##" && $2 == "[" tag "]" { found=1; next }
+            found && /^## / { exit }
             found { print }
           ' CHANGELOG.md)"
+          if [[ -z "$(echo "$CHANGELOG_SECTION" | tr -d '[:space:]')" ]]; then
+            echo "::error::CHANGELOG.md 缺少当前版本的更新内容"
+            exit 1
+          fi
 
           INSTALL_FOOTER=$(cat <<'EOF'
 
           ---
           ### 安装说明（Apple Silicon & Intel 通用，需 macOS 14.0+）
           1. 下载下方 `universal.dmg`（附 `.sha256` 校验文件），打开后将 `LumiShot.app` 拖入 `Applications` 文件夹。
-          2. 首次打开如提示“无法验证开发者”或“已损坏”（免费开源未购苹果付费公证证书），在「终端」执行一次以下命令即可：
-             ```bash
-             xattr -cr /Applications/LumiShot.app
-             ```
+          2. 请在安装前核对来源和 SHA-256 校验值。若提示已损坏，请停止安装，重新下载或从源码构建。
           3. 首次截图/录屏时，请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 **LumiShot**。
           EOF
           )
 
-          if [[ -n "$(echo "$CHANGELOG_SECTION" | tr -d '[:space:]')" ]]; then
-            NOTES="## LumiShot ${TAG} 更新内容"$'\n'"${CHANGELOG_SECTION}"$'\n'"${INSTALL_FOOTER}"
-          else
-            NOTES="## LumiShot ${TAG}"$'\n\n'"免费开源、100% 本地离线的 macOS 原生截图 / 标注 / 美化 / 贴图 / OCR / 滚动长截图 / 录屏工具。${INSTALL_FOOTER}"
-          fi
-
+          NOTES="## LumiShot $TAG 更新内容"$'\n'"$CHANGELOG_SECTION"$'\n'"$INSTALL_FOOTER"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG_FILE" "$SHA_FILE" --clobber
-          else
-            gh release create "$TAG" "$DMG_FILE" "$SHA_FILE" \
-              --title "LumiShot $TAG" \
-              --notes "$NOTES"
+            echo "::error::该版本已发布，保留已有安装包及校验文件"
+            exit 1
           fi
+          gh release create "$TAG" "$DMG_FILE" "$SHA_FILE" \
+            --target "$GITHUB_SHA" \
+            --title "LumiShot $TAG" \
+            --notes "$NOTES"

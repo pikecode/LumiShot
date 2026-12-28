@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import LumiShotCore
 import Vision
 
 public enum OCRService {
@@ -63,8 +64,8 @@ public final class TextResultWindowController: NSWindowController, NSTextViewDel
     private var closeObserver: NSObjectProtocol?
     private let textView = NSTextView()
     private let countLabel = NSTextField(labelWithString: "")
-    private let copyButton = NSButton(title: "复制全部", target: nil, action: nil)
-    private let openLinkButton = NSButton(title: "打开链接", target: nil, action: nil)
+    private let copyButton = NSButton(title: L10n.tr("复制全部", "Copy All"), target: nil, action: nil)
+    private let openLinkButton = NSButton(title: L10n.tr("打开链接", "Open Link"), target: nil, action: nil)
 
     public static func present(title: String, text: String, previewImage: CGImage? = nil) {
         let controller = TextResultWindowController(title: title, initialText: text)
@@ -195,7 +196,7 @@ public final class TextResultWindowController: NSWindowController, NSTextViewDel
     }
 
     private func updateMeta() {
-        countLabel.stringValue = "\(textView.string.count) 个字符"
+        countLabel.stringValue = L10n.tr("\(textView.string.count) 个字符", "Characters: \(textView.string.count)")
         openLinkButton.isHidden = (detectedURL() == nil)
     }
 
@@ -208,9 +209,9 @@ public final class TextResultWindowController: NSWindowController, NSTextViewDel
     @objc private func copyAllText() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(textView.string, forType: .string)
-        copyButton.title = "已复制 ✓"
+        copyButton.title = L10n.tr("已复制 ✓", "Copied ✓")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.copyButton.title = "复制全部"
+            self?.copyButton.title = L10n.tr("复制全部", "Copy All")
         }
     }
 }

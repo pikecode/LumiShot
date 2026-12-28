@@ -7,6 +7,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
     private let captureCoordinator = CaptureSessionCoordinator()
+    private var lastRegion: CaptureRegion?
+    private let captureActions = ImageIOHelper.captureActions
     private var isRecording = false
     private var recordingTimeText = "00:00"
 
@@ -66,12 +68,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard ScreenRecorderController.shared.isRecording else {
+        let recorder = ScreenRecorderController.shared
+        guard recorder.isRecording || recorder.isFinishing || captureActions.wait(timeout: .now()) == .timedOut else {
             return .terminateNow
         }
         Task { @MainActor in
-            await ScreenRecorderController.shared.stopRecordingAndWait(discard: false)
-            NSApp.reply(toApplicationShouldTerminate: true)
+            await recorder.stopRecordingAndWait()
+            captureActions.notify(queue: .main) {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
         }
         return .terminateLater
     }
@@ -134,6 +139,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         capItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
         menu.addItem(capItem)
 
+        let repeatItem = NSMenuItem(title: label(ShortcutAction.repeatCapture.title, for: .repeatCapture), action: #selector(repeatCapture), keyEquivalent: "")
+        repeatItem.target = self
+        repeatItem.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)
+        menu.addItem(repeatItem)
+
         let delayMenuItem = NSMenuItem(title: L10n.tr("延时截图", "Delayed Capture"), action: nil, keyEquivalent: "")
         delayMenuItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
         let delaySub = NSMenu()
@@ -157,6 +167,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let recRegion = NSMenuItem(title: label(L10n.tr("区域录屏", "Record Region"), for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
         recRegion.target = self
         recSub.addItem(recRegion)
+        let recWindow = NSMenuItem(title: L10n.tr("窗口录屏…", "Record Window…"), action: #selector(startWindowRecording), keyEquivalent: "")
+        recWindow.target = self
+        recSub.addItem(recWindow)
         let recFull = NSMenuItem(title: L10n.tr("全屏录屏", "Record Fullscreen"), action: #selector(startFullscreenRecording), keyEquivalent: "")
         recFull.target = self
         recSub.addItem(recFull)
@@ -200,14 +213,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             historySubmenu.addItem(.separator())
             let df = DateFormatter()
             df.dateFormat = "HH:mm:ss"
-            for (idx, entry) in historyEntries.prefix(8).enumerated() {
+            for entry in historyEntries.prefix(8) {
                 let item = NSMenuItem(
                     title: "\(df.string(from: entry.createdAt))  \(entry.sourceLabel) (\(entry.width)×\(entry.height))",
                     action: #selector(copyHistoryEntry(_:)),
                     keyEquivalent: ""
                 )
                 item.target = self
-                item.tag = idx
+                item.representedObject = entry.id
                 item.image = CaptureHistoryManager.shared.loadThumbnail(for: entry, maxSide: 32)
                 historySubmenu.addItem(item)
             }
@@ -235,6 +248,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 switch action {
                 case .capture:
                     self.startScreenshot()
+                case .repeatCapture:
+                    self.repeatCapture()
                 case .scrollingCapture:
                     self.startScrollingCapture()
                 case .recordScreen:
@@ -259,6 +274,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         beginOverlay(mode: .screenshot)
     }
 
+    @objc private func repeatCapture() {
+        beginOverlay(mode: .screenshot, previousRegion: lastRegion)
+    }
+
     @objc public func startDelayedScreenshot3s() {
         DelayedCaptureController.shared.start(seconds: 3) { [weak self] in
             self?.beginOverlay(mode: .screenshot)
@@ -279,6 +298,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         beginOverlay(mode: .recording)
     }
 
+    @objc private func startWindowRecording() {
+        ScreenRecorderController.shared.chooseWindow()
+    }
+
     @objc public func startFullscreenRecording() {
         ScreenRecorderController.shared.startFullscreenRecording()
     }
@@ -293,7 +316,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc public func beautifyFromClipboard() {
         guard let (img, _) = ImageIOHelper.readImageFromPasteboard() else {
-            FloatingHUDToast.show("剪贴板中没有图片", icon: "exclamationmark.circle")
+            FloatingHUDToast.show(L10n.tr("剪贴板中没有图片", "No image on the clipboard"), icon: "exclamationmark.circle")
             return
         }
         BeautifyWindowController.present(cgImage: img)
@@ -305,10 +328,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func copyHistoryEntry(_ sender: NSMenuItem) {
         let entries = CaptureHistoryManager.shared.entries
-        guard sender.tag >= 0 && sender.tag < entries.count else { return }
-        if let img = CaptureHistoryManager.shared.loadCGImage(for: entries[sender.tag]) {
+        guard let id = sender.representedObject as? UUID, let entry = entries.first(where: { $0.id == id }) else { return }
+        if let img = CaptureHistoryManager.shared.loadCGImage(for: entry) {
             ImageIOHelper.copyToPasteboard(cgImage: img)
-            FloatingHUDToast.show("已重新复制到剪贴板")
+            FloatingHUDToast.show(L10n.tr("已重新复制到剪贴板", "Copied to clipboard"))
         }
     }
 
@@ -333,41 +356,62 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         NSApp.terminate(nil)
     }
 
-    private func beginOverlay(mode: CaptureOverlayMode) {
+    private func beginOverlay(mode: CaptureOverlayMode, previousRegion: CaptureRegion? = nil) {
         DelayedCaptureController.shared.cancel()
-        captureCoordinator.begin(mode: mode) { result in
+        captureCoordinator.begin(mode: mode, previousRegion: previousRegion) { [captureActions] result in
+            let id = self.captureCoordinator.sessionID
+            let request = CaptureHistoryManager.shared.request()
+            captureActions.enter()
             Task { @MainActor in
+                defer { captureActions.leave() }
                 switch result {
-                case .copied(let img, let logicalSize):
-                    let pngData = ImageIOHelper.copyToPasteboard(cgImage: img, logicalSize: logicalSize)
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("区域截图", "Screenshot"), pngData: pngData)
+                case .copied(let img, let region):
+                    self.lastRegion = region
+                    let pngData = ImageIOHelper.copyToPasteboard(cgImage: img, logicalSize: region.rect.size)
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("区域截图", "Screenshot"), pngData: pngData, request: request)
+                    var file: URL?
                     if AppSettingsStore.shared.autoSaveOnCopy {
-                        ImageIOHelper.saveDirectlyInBackground(cgImage: img, pngData: pngData)
-                        FloatingHUDToast.show(L10n.tr("已复制到剪贴板并自动保存", "Copied & auto-saved"))
+                        file = await ImageIOHelper.saveDirectly(cgImage: img, playSound: false, pngData: pngData)
+                        if file != nil {
+                            FloatingHUDToast.show(L10n.tr("已复制到剪贴板并自动保存", "Copied & auto-saved"))
+                        } else {
+                            FloatingHUDToast.show(L10n.tr("自动保存失败，请检查保存目录和剩余空间", "Auto-save failed. Check the folder and free space."), icon: "exclamationmark.triangle")
+                        }
                     } else {
                         FloatingHUDToast.show(L10n.tr("已复制到剪贴板", "Copied to clipboard"))
                     }
-
-                case .saved(let img, _):
-                    if let url = ImageIOHelper.saveWithDialog(cgImage: img) {
-                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("已保存截图", "Saved Capture"))
-                        FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
+                    if self.captureCoordinator.sessionID == id {
+                        CapturePreviewPanel.present(.screenshot(img, region, pngData, file))
                     }
 
-                case .quickSaved(let img, _):
-                    if let url = ImageIOHelper.saveDirectly(cgImage: img) {
-                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("快速保存", "Quick Save"))
+                case .saved(let img, let region):
+                    if let url = ImageIOHelper.saveWithDialog(cgImage: img) {
+                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("已保存截图", "Saved Capture"), request: request)
+                        FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
+                        if self.captureCoordinator.sessionID == id {
+                            self.lastRegion = region
+                            CapturePreviewPanel.present(.screenshot(img, region, nil, url))
+                        }
+                    }
+
+                case .quickSaved(let img, let region):
+                    if let url = await ImageIOHelper.saveDirectly(cgImage: img) {
+                        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("快速保存", "Quick Save"), request: request)
                         FloatingHUDToast.show(L10n.tr("已快速保存：\(url.lastPathComponent)", "Quick saved: \(url.lastPathComponent)"))
+                        if self.captureCoordinator.sessionID == id {
+                            self.lastRegion = region
+                            CapturePreviewPanel.present(.screenshot(img, region, nil, url))
+                        }
                     } else {
                         FloatingHUDToast.show(L10n.tr("快速保存失败", "Quick save failed"), icon: "xmark.circle")
                     }
 
                 case .pinned(let img, let globalFrame):
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("桌面贴图", "Pin"))
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("桌面贴图", "Pin"), request: request)
                     PinWindowManager.shared.pin(cgImage: img, at: globalFrame)
 
                 case .beautify(let img):
-                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("原图", "Original"))
+                    CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("原图", "Original"), request: request)
                     BeautifyWindowController.present(cgImage: img)
 
                 case .ocr(let img):

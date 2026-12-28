@@ -25,6 +25,8 @@ public final class SettingsWindowController: NSWindowController {
     private var languagePopup: NSPopUpButton!
     private var soundCheckbox: NSButton!
     private var autoSaveOnCopyCheckbox: NSButton!
+    private var historyCheckbox: NSButton!
+    private var previewCheckbox: NSButton!
     private var launchAtLoginCheckbox: NSButton!
     private var launchStatusLabel: NSTextField!
 
@@ -53,7 +55,6 @@ public final class SettingsWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "LumiShot 设置"
         win.minSize = NSSize(width: 560, height: 480)
         win.center()
         win.isReleasedWhenClosed = false
@@ -309,6 +310,12 @@ public final class SettingsWindowController: NSWindowController {
 
         autoSaveOnCopyCheckbox = NSButton(checkboxWithTitle: L10n.tr("复制截图到剪贴板时，自动静默保存到默认目录（也可按 ⇧⌘S 快速保存）", "Auto-save screenshot to default folder when copying (or press ⇧⌘S)"), target: self, action: #selector(autoSaveToggled))
         stack.addArrangedSubview(autoSaveOnCopyCheckbox)
+
+        previewCheckbox = NSButton(checkboxWithTitle: L10n.tr("复制或保存截图后显示可拖拽的悬浮预览", "Show a draggable preview after copying or saving a screenshot"), target: self, action: #selector(previewToggled))
+        stack.addArrangedSubview(previewCheckbox)
+
+        historyCheckbox = NSButton(checkboxWithTitle: L10n.tr("保留最近 20 条截图历史（关闭后保留已有记录）", "Keep the last 20 captures (turning off keeps existing items)"), target: self, action: #selector(historyToggled))
+        stack.addArrangedSubview(historyCheckbox)
 
         return stack
     }
@@ -640,7 +647,7 @@ public final class SettingsWindowController: NSWindowController {
         let enable = (launchAtLoginCheckbox.state == .on)
         if let err = LaunchAtLoginManager.setEnabled(enable) {
             let alert = NSAlert()
-            alert.messageText = "设置开机自启动失败"
+            alert.messageText = L10n.tr("设置开机自启动失败", "Could not change Launch at Login")
             alert.informativeText = err.localizedDescription
             alert.runModal()
         }
@@ -660,6 +667,15 @@ public final class SettingsWindowController: NSWindowController {
 
     @objc private func autoSaveToggled() {
         settings.autoSaveOnCopy = (autoSaveOnCopyCheckbox.state == .on)
+    }
+
+    @objc private func historyToggled() {
+        CaptureHistoryManager.shared.isEnabled = historyCheckbox.state == .on
+    }
+
+    @objc private func previewToggled() {
+        settings.showCapturePreview = previewCheckbox.state == .on
+        if !settings.showCapturePreview { CapturePreviewPanel.dismissScreenshot() }
     }
 
     @objc private func languageChanged() {
@@ -689,8 +705,8 @@ public final class SettingsWindowController: NSWindowController {
 
     @objc private func recordingCheckboxesChanged() {
         settings.recordingCountdown = (countdownCheckbox.state == .on)
-        settings.recordSystemAudio = (sysAudioCheckbox.state == .on)
-        settings.recordMicrophone = (micCheckbox.state == .on)
+        if sysAudioCheckbox.isEnabled { settings.recordSystemAudio = sysAudioCheckbox.state == .on }
+        if micCheckbox.isEnabled { settings.recordMicrophone = micCheckbox.state == .on }
         settings.showCursorInRecording = (cursorCheckbox.state == .on)
         settings.showClicksInRecording = (clickRippleCheckbox.state == .on)
     }
@@ -699,10 +715,10 @@ public final class SettingsWindowController: NSWindowController {
         let enable = (keystrokeCheckbox.state == .on)
         if enable && !PermissionManager.hasAccessibilityPermission {
             let alert = NSAlert()
-            alert.messageText = "按键提示需要“辅助功能”权限"
-            alert.informativeText = "为了在录屏时捕获并显示组合快捷键（仅显示组合键与功能键，不记录普通文本输入），请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "仍然开启")
+            alert.messageText = L10n.tr("按键提示需要“辅助功能”权限", "Keystroke display requires Accessibility access")
+            alert.informativeText = L10n.tr("为了在录屏时捕获并显示组合快捷键（仅显示组合键与功能键，不记录普通文本输入），请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。", "Allow LumiShot in System Settings → Privacy & Security → Accessibility to display shortcuts and function keys during recording. Ordinary text input is not shown.")
+            alert.addButton(withTitle: L10n.tr("打开系统设置", "Open System Settings"))
+            alert.addButton(withTitle: L10n.tr("仍然开启", "Enable Anyway"))
             if alert.runModal() == .alertFirstButtonReturn {
                 PermissionManager.requestAccessibilityPermission()
                 PermissionManager.openAccessibilitySettings()
@@ -728,6 +744,8 @@ public final class SettingsWindowController: NSWindowController {
         }
         soundCheckbox.state = settings.playCaptureSound ? .on : .off
         autoSaveOnCopyCheckbox.state = settings.autoSaveOnCopy ? .on : .off
+        historyCheckbox.state = settings.keepCaptureHistory ? .on : .off
+        previewCheckbox.state = settings.showCapturePreview ? .on : .off
         launchAtLoginCheckbox.state = LaunchAtLoginManager.isEnabled ? .on : .off
         launchStatusLabel.stringValue = "(\(LaunchAtLoginManager.statusDescription))"
     }
@@ -755,11 +773,11 @@ public final class SettingsWindowController: NSWindowController {
         let isGIF = (settings.videoFormat == .gif)
         fpsPopup.isEnabled = !isGIF
         sysAudioCheckbox.isEnabled = !isGIF
-        micCheckbox.isEnabled = !isGIF
+        micCheckbox.isEnabled = settings.videoFormat.supportsMicrophone
 
         countdownCheckbox.state = settings.recordingCountdown ? .on : .off
-        sysAudioCheckbox.state = settings.recordSystemAudio ? .on : .off
-        micCheckbox.state = settings.recordMicrophone ? .on : .off
+        sysAudioCheckbox.state = sysAudioCheckbox.isEnabled && settings.recordSystemAudio ? .on : .off
+        micCheckbox.state = micCheckbox.isEnabled && settings.recordMicrophone ? .on : .off
         cursorCheckbox.state = settings.showCursorInRecording ? .on : .off
         clickRippleCheckbox.state = settings.showClicksInRecording ? .on : .off
         keystrokeCheckbox.state = settings.showKeystrokesInRecording ? .on : .off
@@ -771,10 +789,12 @@ public final class SettingsWindowController: NSWindowController {
         screenPermButton.title = screenOK ? L10n.tr("已授权", "Granted") : L10n.tr("前往设置", "Open Settings")
         screenPermButton.isEnabled = !screenOK
 
-        let micOK = PermissionManager.hasMicrophonePermission
+        let micSupported = VideoSaveFormat.mp4.supportsMicrophone
+        let micOK = micSupported && PermissionManager.hasMicrophonePermission
         micPermLabel.stringValue = (micOK ? "✅ " : "⚪️ ") + L10n.tr("麦克风", "Microphone")
         micPermButton.title = micOK ? L10n.tr("已授权", "Granted") : L10n.tr("请求 / 设置", "Request / Settings")
-        micPermButton.isEnabled = !micOK
+        if !micSupported { micPermButton.title = L10n.tr("需 macOS 15+", "Requires macOS 15+") }
+        micPermButton.isEnabled = micSupported && !micOK
 
         let axOK = PermissionManager.hasAccessibilityPermission
         axPermLabel.stringValue = (axOK ? "✅ " : "⚪️ ") + L10n.tr("辅助功能", "Accessibility")

@@ -11,6 +11,7 @@ public enum CarbonModifierMask {
 
 public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
     case capture = "capture"
+    case repeatCapture = "repeatCapture"
     case scrollingCapture = "scrollingCapture"
     case recordScreen = "recordScreen"
     case quickOCR = "quickOCR"
@@ -21,6 +22,7 @@ public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
     public var title: String {
         switch self {
         case .capture: return L10n.tr("区域 / 窗口截图", "Region / Window Capture")
+        case .repeatCapture: return L10n.tr("重复上次选区", "Reuse Last Selection")
         case .scrollingCapture: return L10n.tr("滚动长截图", "Scrolling Capture")
         case .recordScreen: return L10n.tr("区域录屏", "Region Screen Recording")
         case .quickOCR: return L10n.tr("截图 OCR 文字识别", "Quick OCR")
@@ -33,6 +35,8 @@ public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
         case .capture:
             // Option + A (kVK_ANSI_A = 0x00)
             return KeyCombo(keyCode: 0x00, carbonModifiers: CarbonModifierMask.option)
+        case .repeatCapture:
+            return KeyCombo(keyCode: 0x00, carbonModifiers: CarbonModifierMask.option | CarbonModifierMask.shift)
         case .scrollingCapture:
             // Option + S (kVK_ANSI_S = 0x01)
             return KeyCombo(keyCode: 0x01, carbonModifiers: CarbonModifierMask.option)
@@ -51,6 +55,7 @@ public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
     public var hotKeyID: UInt32 {
         switch self {
         case .capture: return 1
+        case .repeatCapture: return 6
         case .scrollingCapture: return 2
         case .recordScreen: return 3
         case .quickOCR: return 4
@@ -136,6 +141,11 @@ public enum VideoSaveFormat: String, CaseIterable, Codable, Identifiable {
     case mp4 = "mp4"
     case gif = "gif"
 
+    public var supportsMicrophone: Bool {
+        if #available(macOS 15.0, *) { return self == .mp4 }
+        return false
+    }
+
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
@@ -151,7 +161,7 @@ public final class AppSettingsStore: ObservableObject {
     public static let shortcutsDidChangeNotification = Notification.Name("LumiShotShortcutsDidChange")
 
     private let defaults: UserDefaults
-    private let shortcutsKey = "lumishot.shortcuts.v1"
+    private let shortcutsKey = "lumishot.shortcuts.v2"
 
     @Published public var shortcuts: [ShortcutAction: KeyCombo] {
         didSet {
@@ -206,6 +216,14 @@ public final class AppSettingsStore: ObservableObject {
 
     @Published public var autoSaveOnCopy: Bool {
         didSet { defaults.set(autoSaveOnCopy, forKey: "lumishot.autoSaveOnCopy") }
+    }
+
+    @Published public var keepCaptureHistory: Bool {
+        didSet { defaults.set(keepCaptureHistory, forKey: "lumishot.keepCaptureHistory") }
+    }
+
+    @Published public var showCapturePreview: Bool {
+        didSet { defaults.set(showCapturePreview, forKey: "lumishot.showCapturePreview") }
     }
 
     @Published public var appLanguage: AppLanguage {
@@ -298,6 +316,8 @@ public final class AppSettingsStore: ObservableObject {
         self.showClicksInRecording = defaults.bool(forKey: "lumishot.showClicksInRecording")
         self.showKeystrokesInRecording = defaults.bool(forKey: "lumishot.showKeystrokesInRecording")
         self.autoSaveOnCopy = defaults.bool(forKey: "lumishot.autoSaveOnCopy")
+        self.keepCaptureHistory = defaults.object(forKey: "lumishot.keepCaptureHistory") as? Bool ?? true
+        self.showCapturePreview = defaults.object(forKey: "lumishot.showCapturePreview") as? Bool ?? true
         if let langRaw = defaults.string(forKey: "lumishot.appLanguage"),
            let lang = AppLanguage(rawValue: langRaw) {
             self.appLanguage = lang
@@ -305,17 +325,23 @@ public final class AppSettingsStore: ObservableObject {
             self.appLanguage = .system
         }
 
-        // Load shortcuts
+        // 已保存的映射中缺失的动作表示用户清除了快捷键。
         var loaded: [ShortcutAction: KeyCombo] = [:]
-        for action in ShortcutAction.allCases {
-            loaded[action] = action.defaultCombo
-        }
-        if let data = defaults.data(forKey: shortcutsKey),
+        let current = defaults.data(forKey: shortcutsKey)
+        if let data = current ?? defaults.data(forKey: "lumishot.shortcuts.v1"),
            let decoded = try? JSONDecoder().decode([String: KeyCombo].self, from: data) {
             for (k, v) in decoded {
                 if let action = ShortcutAction(rawValue: k) {
                     loaded[action] = v
                 }
+            }
+            let combo = ShortcutAction.repeatCapture.defaultCombo
+            if current == nil && !loaded.values.contains(combo) {
+                loaded[.repeatCapture] = combo
+            }
+        } else {
+            for action in ShortcutAction.allCases {
+                loaded[action] = action.defaultCombo
             }
         }
         self.shortcuts = loaded

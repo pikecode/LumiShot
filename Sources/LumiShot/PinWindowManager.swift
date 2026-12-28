@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import LumiShotCore
 
 /// Always-on-top borderless floating image window ("Pin" / 贴图).
 public final class PinWindow: NSPanel {
@@ -66,6 +67,9 @@ public final class PinWindow: NSPanel {
             case "w":
                 closePin()
                 return
+            case "e":
+                annotateImage()
+                return
             case "s":
                 saveImage()
                 return
@@ -103,16 +107,20 @@ public final class PinWindow: NSPanel {
     @objc private func copyImage() {
         ImageIOHelper.copyToPasteboard(cgImage: cgImage, logicalSize: originalSize)
         Task { @MainActor in
-            FloatingHUDToast.show("已复制贴图到剪贴板")
+            FloatingHUDToast.show(L10n.tr("已复制贴图到剪贴板", "Pinned image copied to clipboard"))
         }
     }
 
     @objc private func saveImage() {
         Task { @MainActor in
             if let url = ImageIOHelper.saveWithDialog(cgImage: cgImage, prefix: "LumiShot_Pin") {
-                FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+                FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
             }
         }
+    }
+
+    @objc private func annotateImage() {
+        ImageAnnotationWindow.present(cgImage: cgImage)
     }
 
     @objc private func beautifyImage() {
@@ -129,14 +137,14 @@ public final class PinWindow: NSPanel {
                 let text = try await OCRService.recognizeText(in: img)
                 await MainActor.run {
                     if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        FloatingHUDToast.show("未识别到文字", icon: "exclamationmark.circle")
+                        FloatingHUDToast.show(L10n.tr("未识别到文字", "No text detected"), icon: "exclamationmark.circle")
                     } else {
-                        TextResultWindowController.present(title: "OCR 文字识别结果", text: text, previewImage: img)
+                        TextResultWindowController.present(title: L10n.tr("OCR 文字识别结果", "OCR Result"), text: text, previewImage: img)
                     }
                 }
             } catch {
                 await MainActor.run {
-                    FloatingHUDToast.show("OCR 识别失败", icon: "xmark.circle")
+                    FloatingHUDToast.show(L10n.tr("OCR 识别失败", "OCR failed"), icon: "xmark.circle")
                 }
             }
         }
@@ -149,14 +157,14 @@ public final class PinWindow: NSPanel {
                 let codes = try await OCRService.detectBarcodes(in: img)
                 await MainActor.run {
                     if codes.isEmpty {
-                        FloatingHUDToast.show("未检测到二维码", icon: "exclamationmark.circle")
+                        FloatingHUDToast.show(L10n.tr("未检测到二维码", "No QR code detected"), icon: "exclamationmark.circle")
                     } else {
-                        TextResultWindowController.present(title: "二维码识别结果", text: codes.joined(separator: "\n"), previewImage: img)
+                        TextResultWindowController.present(title: L10n.tr("二维码识别结果", "QR Code Result"), text: codes.joined(separator: "\n"), previewImage: img)
                     }
                 }
             } catch {
                 await MainActor.run {
-                    FloatingHUDToast.show("二维码识别失败", icon: "xmark.circle")
+                    FloatingHUDToast.show(L10n.tr("二维码识别失败", "QR code detection failed"), icon: "xmark.circle")
                 }
             }
         }
@@ -184,45 +192,49 @@ public final class PinWindow: NSPanel {
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
-        let copyItem = NSMenuItem(title: "复制图片 (⌘C)", action: #selector(copyImage), keyEquivalent: "")
+        let copyItem = NSMenuItem(title: L10n.tr("复制图片 (⌘C)", "Copy Image (⌘C)"), action: #selector(copyImage), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
 
-        let saveItem = NSMenuItem(title: "保存图片... (⌘S)", action: #selector(saveImage), keyEquivalent: "")
+        let saveItem = NSMenuItem(title: L10n.tr("保存图片... (⌘S)", "Save Image… (⌘S)"), action: #selector(saveImage), keyEquivalent: "")
         saveItem.target = self
         menu.addItem(saveItem)
 
         menu.addItem(.separator())
 
-        let beautifyItem = NSMenuItem(title: "一键美化...", action: #selector(beautifyImage), keyEquivalent: "")
+        let editItem = NSMenuItem(title: L10n.tr("再次标注… (⌘E)", "Annotate… (⌘E)"), action: #selector(annotateImage), keyEquivalent: "")
+        editItem.target = self
+        menu.addItem(editItem)
+
+        let beautifyItem = NSMenuItem(title: L10n.tr("一键美化...", "Beautify…"), action: #selector(beautifyImage), keyEquivalent: "")
         beautifyItem.target = self
         menu.addItem(beautifyItem)
 
-        let ocrItem = NSMenuItem(title: "OCR 文字识别", action: #selector(performOCR), keyEquivalent: "")
+        let ocrItem = NSMenuItem(title: L10n.tr("OCR 文字识别", "Recognize Text (OCR)"), action: #selector(performOCR), keyEquivalent: "")
         ocrItem.target = self
         menu.addItem(ocrItem)
 
-        let qrItem = NSMenuItem(title: "识别二维码", action: #selector(performQRDetect), keyEquivalent: "")
+        let qrItem = NSMenuItem(title: L10n.tr("识别二维码", "Detect QR Code"), action: #selector(performQRDetect), keyEquivalent: "")
         qrItem.target = self
         menu.addItem(qrItem)
 
         menu.addItem(.separator())
 
-        let resetItem = NSMenuItem(title: "还原原始尺寸与透明度 (⌘0)", action: #selector(resetSizeAndOpacity), keyEquivalent: "")
+        let resetItem = NSMenuItem(title: L10n.tr("还原原始尺寸与透明度 (⌘0)", "Reset Size and Opacity (⌘0)"), action: #selector(resetSizeAndOpacity), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
 
-        let tipItem = NSMenuItem(title: "提示：滚轮缩放 · ⌥+滚轮调透明度", action: nil, keyEquivalent: "")
+        let tipItem = NSMenuItem(title: L10n.tr("提示：滚轮缩放 · ⌥+滚轮调透明度", "Scroll to zoom · ⌥+scroll for opacity"), action: nil, keyEquivalent: "")
         tipItem.isEnabled = false
         menu.addItem(tipItem)
 
         menu.addItem(.separator())
 
-        let closeItem = NSMenuItem(title: "关闭此贴图 (ESC)", action: #selector(closePin), keyEquivalent: "")
+        let closeItem = NSMenuItem(title: L10n.tr("关闭此贴图 (ESC)", "Close Pin (Esc)"), action: #selector(closePin), keyEquivalent: "")
         closeItem.target = self
         menu.addItem(closeItem)
 
-        let closeAllItem = NSMenuItem(title: "关闭全部贴图", action: #selector(closeAllPins), keyEquivalent: "")
+        let closeAllItem = NSMenuItem(title: L10n.tr("关闭全部贴图", "Close All Pins"), action: #selector(closeAllPins), keyEquivalent: "")
         closeAllItem.target = self
         menu.addItem(closeAllItem)
 
@@ -320,9 +332,13 @@ public final class PinWindowManager {
 
     public func pinFromClipboard() {
         guard let (img, size) = ImageIOHelper.readImageFromPasteboard() else {
-            FloatingHUDToast.show("剪贴板中没有图片", icon: "exclamationmark.circle")
+            FloatingHUDToast.show(L10n.tr("剪贴板中没有图片", "No image on the clipboard"), icon: "exclamationmark.circle")
             return
         }
+        pinCentered(cgImage: img, size: size)
+    }
+
+    func pinCentered(cgImage: CGImage, size: NSSize) {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         // Clamp huge images nicely inside screen
@@ -336,7 +352,7 @@ public final class PinWindowManager {
             width: displaySize.width,
             height: displaySize.height
         )
-        pin(cgImage: img, at: frame)
+        pin(cgImage: cgImage, at: frame)
     }
 
     public func closeAll() {

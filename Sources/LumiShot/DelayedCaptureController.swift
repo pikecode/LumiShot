@@ -48,14 +48,14 @@ public final class DelayedCaptureController {
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let textLabel = NSTextField(labelWithString: "\(remaining) 秒后开始截图...")
+        let textLabel = NSTextField(labelWithString: L10n.tr("\(remaining) 秒后开始截图...", "Capture in \(remaining)s…"))
         textLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         textLabel.textColor = .white
         label = textLabel
         stack.addArrangedSubview(textLabel)
 
         let cancelBtn = ActionButton()
-        cancelBtn.title = "取消"
+        cancelBtn.title = L10n.tr("取消", "Cancel")
         cancelBtn.isBordered = false
         cancelBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         cancelBtn.contentTintColor = .white
@@ -69,7 +69,7 @@ public final class DelayedCaptureController {
         ])
         cancelBtn.onClick = { [weak self] in
             self?.cancel()
-            FloatingHUDToast.show("已取消延时截图", icon: "xmark.circle")
+            FloatingHUDToast.show(L10n.tr("已取消延时截图", "Delayed capture canceled"), icon: "xmark.circle")
         }
         stack.addArrangedSubview(cancelBtn)
 
@@ -106,7 +106,7 @@ public final class DelayedCaptureController {
                         cb?()
                     }
                 } else {
-                    self.label?.stringValue = "\(self.remaining) 秒后开始截图..."
+                    self.label?.stringValue = L10n.tr("\(self.remaining) 秒后开始截图...", "Capture in \(self.remaining)s…")
                     if AppSettingsStore.shared.playCaptureSound {
                         NSSound(named: NSSound.Name("Tink"))?.play()
                     }

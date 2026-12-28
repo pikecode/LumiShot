@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import LumiShotCore
 
 /// Fullscreen borderless window hosting `CaptureOverlayView` across each connected display.
 public final class CaptureOverlayWindow: NSPanel {
@@ -57,12 +58,15 @@ public final class CaptureOverlayWindow: NSPanel {
 public final class CaptureSessionCoordinator {
     private var overlayWindows: [CaptureOverlayWindow] = []
     private var isActive = false
+    private(set) var sessionID = UUID()
 
-    public func begin(mode: CaptureOverlayMode, onResult: @escaping (CaptureOverlayResult) -> Void) {
+    public func begin(mode: CaptureOverlayMode, previousRegion: CaptureRegion? = nil, onResult: @escaping (CaptureOverlayResult) -> Void) {
         guard !isActive else { return }
         guard PermissionManager.ensureScreenRecordingPermissionWithAlert() else { return }
 
         isActive = true
+        sessionID = UUID()
+        CapturePreviewPanel.dismissScreenshot()
 
         Task { [weak self] in
             do {
@@ -108,6 +112,13 @@ public final class CaptureSessionCoordinator {
                     for win in self.overlayWindows {
                         win.orderFrontRegardless()
                     }
+                    if let previousRegion {
+                        if let restored = self.overlayWindows.first(where: { $0.overlayView?.restoreSelection(previousRegion) == true }) {
+                            focusWindow = restored
+                        } else {
+                            focusWindow?.overlayView?.showToast(L10n.tr("显示器已变化，请重新框选", "Display changed. Select a new area."))
+                        }
+                    }
                     let primary = focusWindow ?? self.overlayWindows.first
                     primary?.makeKeyAndOrderFront(nil)
                     if let view = primary?.overlayView {
@@ -118,10 +129,10 @@ public final class CaptureSessionCoordinator {
                 await MainActor.run {
                     self?.isActive = false
                     let alert = NSAlert()
-                    alert.messageText = "无法捕获屏幕"
-                    alert.informativeText = "屏幕捕获失败：\(error.localizedDescription)\n\n请确认已在系统设置中授予 LumiShot 屏幕录制权限。"
-                    alert.addButton(withTitle: "打开系统设置")
-                    alert.addButton(withTitle: "好")
+                    alert.messageText = L10n.tr("无法捕获屏幕", "Screen capture failed")
+                    alert.informativeText = L10n.tr("屏幕捕获失败：\(error.localizedDescription)\n\n请确认已在系统设置中授予 LumiShot 屏幕录制权限。", "\(error.localizedDescription)\n\nCheck that LumiShot has screen recording access in System Settings.")
+                    alert.addButton(withTitle: L10n.tr("打开系统设置", "Open System Settings"))
+                    alert.addButton(withTitle: L10n.tr("好", "OK"))
                     NSApp.activate(ignoringOtherApps: true)
                     if alert.runModal() == .alertFirstButtonReturn {
                         PermissionManager.openScreenRecordingSettings()

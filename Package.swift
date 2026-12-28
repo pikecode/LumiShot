@@ -37,6 +37,10 @@ let package = Package(
             name: "LumiShotSelfTest",
             dependencies: ["LumiShotCore"],
             path: "Tests/LumiShotTests"
+        ),
+        .testTarget(
+            name: "LumiShotAppTests",
+            dependencies: ["LumiShot", "LumiShotCore"]
         )
     ]
 )

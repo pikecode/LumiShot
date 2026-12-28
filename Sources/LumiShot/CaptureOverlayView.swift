@@ -4,15 +4,16 @@ import LumiShotCore
 
 public enum CaptureOverlayMode {
     case screenshot
+    case imageEditor
     case scrolling
     case recording
     case quickOCR
 }
 
 public enum CaptureOverlayResult {
-    case copied(CGImage, NSSize)
-    case saved(CGImage, NSSize)
-    case quickSaved(CGImage, NSSize)
+    case copied(CGImage, CaptureRegion)
+    case saved(CGImage, CaptureRegion)
+    case quickSaved(CGImage, CaptureRegion)
     case pinned(CGImage, CGRect)      // image + global AppKit frame
     case ocr(CGImage)
     case qrCode(CGImage)
@@ -52,6 +53,21 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private var state: SelectionState = .idle
     private var selectionRect: CGRect = .zero
+    private weak var sizingButton: NSButton?
+    private var sizing: SelectionSizing = .free {
+        didSet { sizingButton?.contentTintColor = sizing == .free ? .white : .systemBlue }
+    }
+    private var resizeHandles: [ResizeHandle] {
+        guard mode != .imageEditor else { return [] }
+        switch sizing {
+        case .free: return ResizeHandle.allCases
+        case .ratio: return [.topLeft, .topRight, .bottomRight, .bottomLeft]
+        case .pixels: return []
+        }
+    }
+    private var captureRegion: CaptureRegion {
+        CaptureRegion(displayID: snapshot.displayID, screenSize: bounds.size, rect: selectionRect)
+    }
     private var hoveredWindowRect: CGRect?
     private var mouseLocation: CGPoint = .zero
     private var isMouseInside: Bool = false
@@ -92,7 +108,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var deleteSelectedButton: NSButton?
 
     // Zero-copy pixel reader for instant color picking & loupe (saves 60-120MB peak RAM on Retina displays)
-    private let pixelReader: CGImagePixelReader
+    private lazy var pixelReader = CGImagePixelReader(cgImage: snapshot.cgImage)
 
     // Toast feedback inside overlay (e.g. "已复制色值 #FF3B30")
     private var toastMessage: String?
@@ -131,11 +147,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         self.activeTextHasBackground = settings.lastTextHasBackground
         self.activeRectMaskMode = settings.lastRectMaskMode
 
-        self.pixelReader = CGImagePixelReader(cgImage: snapshot.cgImage)
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         buildFloatingToolbars()
+        if mode == .imageEditor {
+            selectionRect = bounds
+            state = .selected
+        }
     }
 
     deinit {
@@ -185,10 +204,11 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // Background screenshot is composited on the underlying GPU CALayer (no per-frame full-screen redraw!)
         ctx.clear(dirtyRect)
+        if mode == .imageEditor { ctx.draw(snapshot.cgImage, in: bounds) }
 
         // 2. Determine highlight rect (either active selection or hovered window)
         let activeRect: CGRect
-        if selectionRect.width >= 2, selectionRect.height >= 2 {
+        if !selectionRect.isEmpty {
             activeRect = selectionRect
         } else if let hovered = hoveredWindowRect, case .idle = state {
             activeRect = hovered
@@ -211,7 +231,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
 
         // 4. Draw annotations inside selectionRect
-        if selectionRect.width >= 2, selectionRect.height >= 2 {
+        if !selectionRect.isEmpty {
             ensureEffectCacheIfNeeded()
 
             ctx.saveGState()
@@ -243,13 +263,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             }
             ctx.restoreGState()
 
+            guard mode != .imageEditor else { return }
             // Selection border
             let borderColor: NSColor
             switch mode {
             case .recording: borderColor = NSColor(srgbRed: 0.98, green: 0.25, blue: 0.28, alpha: 1)
             case .scrolling: borderColor = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.45, alpha: 1)
             case .quickOCR:  borderColor = NSColor(srgbRed: 0.65, green: 0.40, blue: 1.0, alpha: 1)
-            case .screenshot: borderColor = NSColor(srgbRed: 0.15, green: 0.62, blue: 1.0, alpha: 1)
+            case .screenshot, .imageEditor: borderColor = NSColor(srgbRed: 0.15, green: 0.62, blue: 1.0, alpha: 1)
             }
 
             ctx.saveGState()
@@ -300,7 +321,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private func drawResizeHandles(in ctx: CGContext, rect: CGRect, accent: NSColor) {
         let size: CGFloat = 8
-        for handle in ResizeHandle.allCases {
+        for handle in resizeHandles {
             let pt = handlePoint(handle, in: rect)
             let hRect = CGRect(x: pt.x - size / 2, y: pt.y - size / 2, width: size, height: size)
             ctx.setFillColor(NSColor.white.cgColor)
@@ -348,7 +369,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func drawModeBanner(in ctx: CGContext) {
         let hint: String
         switch mode {
-        case .screenshot: hint = L10n.tr("拖拽框选区域或点击高亮窗口  •  按住 Shift 等比框选  •  按 C 复制色值  •  ESC 取消", "Drag to select or click a window  •  Hold Shift for square  •  Press C to copy HEX  •  ESC to cancel")
+        case .screenshot, .imageEditor: hint = L10n.tr("拖拽框选区域或点击高亮窗口  •  按住 Shift 等比框选  •  按 C 复制色值  •  ESC 取消", "Drag to select or click a window  •  Hold Shift for square  •  Press C to copy HEX  •  ESC to cancel")
         case .scrolling:  hint = L10n.tr("框选需要滚动长截图的区域  •  松开后进入滚动拼接  •  ESC 取消", "Select the scrollable area  •  Release to start stitching  •  ESC to cancel")
         case .recording:  hint = L10n.tr("框选需要录屏的区域  •  松开后开始录制  •  ESC 取消", "Select the area to record  •  Release to start recording  •  ESC to cancel")
         case .quickOCR:   hint = L10n.tr("框选需要识别文字的区域  •  松开后自动离线 OCR  •  ESC 取消", "Select the text region  •  Release for offline OCR  •  ESC to cancel")
@@ -513,7 +534,11 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         nsStr.draw(at: CGPoint(x: rect.minX + padX, y: rect.minY + padY), withAttributes: attrs)
     }
 
-    private func showToast(_ text: String) {
+    func showToast(_ text: String) {
+        if mode == .imageEditor {
+            FloatingHUDToast.show(text)
+            return
+        }
         toastMessage = text
         toastTimer?.invalidate()
         toastTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: false) { [weak self] _ in
@@ -545,6 +570,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
         } else if case .selected = state {
             updateCursorForSelectedState(at: mouseLocation)
+            if mode == .imageEditor { return }
         }
         needsDisplay = true
     }
@@ -659,6 +685,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                         selectedAnnotationID = nil
                         positionAndShowToolbars()
                     }
+                    guard mode != .imageEditor else {
+                        needsDisplay = true
+                        return
+                    }
                     isActivelyAdjustingSelection = true
                     state = .movingSelection(startMouse: pt, initialRect: selectionRect)
                     hideToolbars()
@@ -667,7 +697,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             }
 
             // Click outside selection -> start a fresh selection (if no annotations yet)
-            if annotations.isEmpty {
+            if annotations.isEmpty, sizing == .free, mode != .imageEditor {
                 state = .draggingNew(start: pt)
                 selectionRect = CGRect(origin: pt, size: .zero)
                 hideToolbars()
@@ -818,13 +848,22 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if case .selected = state {
             if activeTool != .none {
                 selectTool(.none)
-            } else {
+            } else if mode != .imageEditor {
                 // Right-click resets selection if selected, or cancels if idle
                 resetToIdle()
             }
         } else {
             onComplete(.cancelled)
         }
+    }
+
+    func restoreSelection(_ region: CaptureRegion) -> Bool {
+        guard mode == .screenshot, region.matches(displayID: snapshot.displayID, screenSize: bounds.size) else { return false }
+        selectionRect = region.rect
+        state = .selected
+        positionAndShowToolbars()
+        needsDisplay = true
+        return true
     }
 
     private func handleSelectionFinalizedIfDirectMode() {
@@ -841,7 +880,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             } else {
                 onComplete(.cancelled)
             }
-        case .screenshot:
+        case .screenshot, .imageEditor:
             positionAndShowToolbars()
             needsDisplay = true
         }
@@ -905,9 +944,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // Single-key tool shortcuts when selection is active in screenshot mode
-        if flags.isEmpty, case .selected = state, mode == .screenshot, activeTextField == nil,
+        if flags.isEmpty, case .selected = state, mode == .screenshot || mode == .imageEditor, activeTextField == nil,
            let ch = event.charactersIgnoringModifiers?.lowercased() {
+            if ch == "d", mode == .screenshot {
+                showSizingMenu()
+                return
+            }
             let toolShortcutMap: [String: AnnotationTool] = [
                 "v": .none,
                 "r": .rectangle,
@@ -944,7 +986,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 case 126: history.mutate(id: selID) { $0.translate(dx: 0, dy: step) }; needsDisplay = true; return
                 default: break
                 }
-            } else {
+            } else if mode != .imageEditor {
                 switch event.keyCode {
                 case 123: selectionRect.origin.x = max(0, selectionRect.origin.x - step); positionAndShowToolbars(); needsDisplay = true
                 case 124: selectionRect.origin.x = min(bounds.width - selectionRect.width, selectionRect.origin.x + step); positionAndShowToolbars(); needsDisplay = true
@@ -961,10 +1003,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func beginInlineTextInput(at viewPoint: CGPoint, localPoint: CGPoint, existingItem: AnnotationItem?) {
         commitActiveTextFieldIfNeeded()
 
-        let fieldW: CGFloat = 250
-        let fieldH: CGFloat = 54
-        let clampedX = min(max(8, viewPoint.x), max(8, bounds.width - fieldW - 8))
-        let clampedY = min(max(8, viewPoint.y - 24), max(8, bounds.height - fieldH - 8))
+        let fieldW = min(250, bounds.width)
+        let fieldH = min(54, bounds.height)
+        let clampedX = min(max(8, viewPoint.x), bounds.width - fieldW)
+        let clampedY = min(max(8, viewPoint.y - 24), bounds.height - fieldH)
 
         let tf = NSTextField(frame: CGRect(x: clampedX, y: clampedY, width: fieldW, height: fieldH))
         let fSize = existingItem?.fontSize ?? max(16, activeLineWidth * 5.5)
@@ -1059,6 +1101,73 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Floating Toolbars
 
+    private func showSizingMenu() {
+        guard let button = sizingButton else { return }
+        let menu = NSMenu()
+        func add(_ title: String, _ value: SelectionSizing) {
+            let item = menu.addItem(withTitle: title, action: #selector(chooseSizing(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = sizing == value ? .on : .off
+        }
+        add(L10n.tr("自由调整", "Free Selection"), .free)
+        menu.addItem(.separator())
+        for (w, h) in [(1, 1), (4, 3), (3, 2), (16, 9), (9, 16)] {
+            add("\(w):\(h)", .ratio(w, h))
+        }
+        menu.addItem(.separator())
+        for (w, h) in [(800, 600), (1280, 720), (1920, 1080)] {
+            add("\(w) × \(h) px", .pixels(w, h))
+        }
+        let custom = menu.addItem(withTitle: L10n.tr("自定义宽高…", "Custom Size…"), action: #selector(customSize), keyEquivalent: "")
+        custom.target = self
+        menu.popUp(positioning: nil, at: .zero, in: button)
+    }
+
+    @objc private func chooseSizing(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? SelectionSizing { applySizing(value) }
+    }
+
+    @objc private func customSize() {
+        let alert = NSAlert()
+        alert.messageText = L10n.tr("固定宽高（像素）", "Fixed Size (pixels)")
+        let scale = snapshot.backingScaleFactor
+        func field(_ length: CGFloat, label: String) -> NSTextField {
+            let input = NSTextField(string: String(Int((length * scale).rounded())))
+            input.setAccessibilityLabel(label)
+            input.widthAnchor.constraint(equalToConstant: 96).isActive = true
+            return input
+        }
+        let width = field(selectionRect.width, label: L10n.tr("宽度", "Width"))
+        let height = field(selectionRect.height, label: L10n.tr("高度", "Height"))
+        let row = NSStackView(views: [width, NSTextField(labelWithString: "×"), height])
+        row.setFrameSize(row.fittingSize)
+        alert.accessoryView = row
+        alert.addButton(withTitle: L10n.tr("应用", "Apply"))
+        alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        alert.window.initialFirstResponder = width
+        defer {
+            window?.makeKey()
+            window?.makeFirstResponder(self)
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let w = Int(width.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let h = Int(height.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        applySizing(.pixels(w, h))
+    }
+
+    func applySizing(_ value: SelectionSizing) {
+        guard mode == .screenshot, case .selected = state else { return }
+        guard let rect = value.fit(selectionRect, in: bounds, scale: snapshot.backingScaleFactor) else {
+            showToast(L10n.tr("宽高须为正整数，且不能超出当前屏幕", "Use positive whole pixels within this display"))
+            return
+        }
+        sizing = value
+        selectionRect = rect
+        selectTool(.none)
+    }
+
     private func buildFloatingToolbars() {
         // Main Toolbar
         let mainBar = NSVisualEffectView()
@@ -1084,6 +1193,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             stack.bottomAnchor.constraint(equalTo: mainBar.bottomAnchor)
         ])
 
+        if mode == .screenshot {
+            let button = makeToolbarButton(symbol: "ruler", tooltip: L10n.tr("选区尺寸与比例 (D)", "Selection Size and Ratio (D)"), tint: nil) { [weak self] in
+                self?.showSizingMenu()
+            }
+            stack.addArrangedSubview(button)
+            sizingButton = button
+        }
+
         // Annotation tools
         let drawTools: [AnnotationTool] = [.rectangle, .ellipse, .arrow, .line, .freehand, .highlighter, .mosaic, .blur, .counter, .text]
         for tool in drawTools {
@@ -1104,22 +1221,23 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         stack.addArrangedSubview(makeSeparator())
 
-        // Advanced Actions: Beautify, OCR, QR, Scrolling, Record, Pin
-        stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: L10n.tr("一键截图美化", "Beautify"), tint: NSColor.systemYellow) { [weak self] in
-            self?.performBeautifyAction()
-        })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: L10n.tr("OCR 文字识别", "OCR Text"), tint: nil) { [weak self] in
-            self?.performOCRAction()
-        })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: L10n.tr("识别二维码", "Scan QR Code"), tint: nil) { [weak self] in
-            self?.performQRAction()
-        })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: L10n.tr("以此选区滚动长截图", "Scrolling Capture"), tint: NSColor.systemGreen) { [weak self] in
-            self?.performScrollingAction()
-        })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: L10n.tr("以此选区录屏", "Record Region"), tint: NSColor.systemRed) { [weak self] in
-            self?.performRecordAction()
-        })
+        if mode != .imageEditor {
+            stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: L10n.tr("一键截图美化", "Beautify"), tint: NSColor.systemYellow) { [weak self] in
+                self?.performBeautifyAction()
+            })
+            stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: L10n.tr("OCR 文字识别", "OCR Text"), tint: nil) { [weak self] in
+                self?.performOCRAction()
+            })
+            stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: L10n.tr("识别二维码", "Scan QR Code"), tint: nil) { [weak self] in
+                self?.performQRAction()
+            })
+            stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: L10n.tr("以此选区滚动长截图", "Scrolling Capture"), tint: NSColor.systemGreen) { [weak self] in
+                self?.performScrollingAction()
+            })
+            stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: L10n.tr("以此选区录屏", "Record Region"), tint: NSColor.systemRed) { [weak self] in
+                self?.performRecordAction()
+            })
+        }
         stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: L10n.tr("桌面置顶贴图", "Pin to Screen"), tint: NSColor.systemOrange) { [weak self] in
             self?.performPinAction()
         })
@@ -1169,12 +1287,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         ])
 
         // Line widths
-        let widths: [(CGFloat, CGFloat, String)] = [(2.0, 6, "细"), (3.5, 9, "中"), (6.0, 13, "粗")]
+        let widths: [(CGFloat, CGFloat, String)] = [(2.0, 6, L10n.tr("细", "Thin")), (3.5, 9, L10n.tr("中", "Medium")), (6.0, 13, L10n.tr("粗", "Thick"))]
         for (lw, dotSize, tip) in widths {
             let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
             btn.isBordered = false
             btn.title = ""
-            btn.toolTip = "粗细：\(tip)"
+            btn.toolTip = L10n.tr("粗细：\(tip)", "Width: \(tip)")
             btn.wantsLayer = true
             btn.layer?.cornerRadius = 11
             btn.translatesAutoresizingMaskIntoConstraints = false
@@ -1408,14 +1526,31 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         deleteSelectedButton?.isHidden = (selectedAnnotationID == nil)
     }
 
+    func installEditorToolbars(in host: NSView) {
+        guard mode == .imageEditor, let main = toolbarContainer, let sub = subToolbarContainer else { return }
+        for bar in [main, sub] {
+            host.addSubview(bar)
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.centerXAnchor.constraint(equalTo: host.centerXAnchor).isActive = true
+        }
+        main.topAnchor.constraint(equalTo: host.topAnchor, constant: 6).isActive = true
+        sub.topAnchor.constraint(equalTo: main.bottomAnchor, constant: 4).isActive = true
+        positionAndShowToolbars()
+    }
+
     private func positionAndShowToolbars() {
         guard let mainBar = toolbarContainer, let subBar = subToolbarContainer else { return }
+        let showSub = activeTool != .none || selectedAnnotationID != nil
+        if mode == .imageEditor {
+            mainBar.isHidden = false
+            subBar.isHidden = !showSub
+            return
+        }
         mainBar.layoutSubtreeIfNeeded()
         subBar.layoutSubtreeIfNeeded()
 
         let mainSize = mainBar.fittingSize
         let subSize = subBar.fittingSize
-        let showSub = (activeTool != .none) || (selectedAnnotationID != nil)
 
         let totalHeightNeeded = mainSize.height + (showSub ? (subSize.height + 6) : 0) + 10
 
@@ -1476,39 +1611,34 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func performCopyAction() {
+    private func outputImage() -> CGImage? {
         commitActiveTextFieldIfNeeded()
-        guard let finalImg = renderFinalCroppedImage() else {
+        if let image = renderFinalCroppedImage() { return image }
+        if mode == .imageEditor {
+            showToast(L10n.tr("无法生成标注图片", "Could not render annotations"))
+        } else {
             onComplete(.cancelled)
-            return
         }
-        onComplete(.copied(finalImg, selectionRect.size))
+        return nil
+    }
+
+    private func performCopyAction() {
+        guard let finalImg = outputImage() else { return }
+        onComplete(.copied(finalImg, captureRegion))
     }
 
     private func performSaveAction() {
-        commitActiveTextFieldIfNeeded()
-        guard let finalImg = renderFinalCroppedImage() else {
-            onComplete(.cancelled)
-            return
-        }
-        onComplete(.saved(finalImg, selectionRect.size))
+        guard let finalImg = outputImage() else { return }
+        onComplete(.saved(finalImg, captureRegion))
     }
 
     private func performQuickSaveAction() {
-        commitActiveTextFieldIfNeeded()
-        guard let finalImg = renderFinalCroppedImage() else {
-            onComplete(.cancelled)
-            return
-        }
-        onComplete(.quickSaved(finalImg, selectionRect.size))
+        guard let finalImg = outputImage() else { return }
+        onComplete(.quickSaved(finalImg, captureRegion))
     }
 
     private func performPinAction() {
-        commitActiveTextFieldIfNeeded()
-        guard let finalImg = renderFinalCroppedImage() else {
-            onComplete(.cancelled)
-            return
-        }
+        guard let finalImg = outputImage() else { return }
         onComplete(.pinned(finalImg, globalRect(fromLocal: selectionRect)))
     }
 
@@ -1566,6 +1696,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func resetToIdle() {
         commitActiveTextFieldIfNeeded()
         selectionRect = .zero
+        sizing = .free
         history.reset()
         selectedAnnotationID = nil
         activeTool = .none
@@ -1577,10 +1708,16 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Helpers
 
+    private func selectionBaseImage() -> CGImage? {
+        if mode == .imageEditor { return snapshot.cgImage }
+        return ScreenCaptureService.cropSnapshot(snapshot, localAppKitRect: selectionRect)
+    }
+
     private func renderFinalCroppedImage() -> CGImage? {
-        guard let cropped = ScreenCaptureService.cropSnapshot(snapshot, localAppKitRect: selectionRect) else {
+        guard let cropped = selectionBaseImage() else {
             return nil
         }
+        if annotations.isEmpty { return cropped }
         return AnnotationRenderer.renderFinalImage(
             baseImage: cropped,
             selectionSize: selectionRect.size,
@@ -1600,7 +1737,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         if cachedSelectionRectForEffects != selectionRect {
             cachedSelectionRectForEffects = selectionRect
-            cachedSelectionBaseImage = ScreenCaptureService.cropSnapshot(snapshot, localAppKitRect: selectionRect)
+            cachedSelectionBaseImage = selectionBaseImage()
             cachedSelectionMosaicImage = nil
             cachedSelectionBlurImage = nil
         }
@@ -1643,7 +1780,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func hitTestResizeHandle(at pt: CGPoint) -> ResizeHandle? {
-        for handle in ResizeHandle.allCases {
+        for handle in resizeHandles {
             let hp = handlePoint(handle, in: selectionRect)
             if hypot(pt.x - hp.x, pt.y - hp.y) <= 9 {
                 return handle
@@ -1683,7 +1820,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             if annotations.contains(where: { AnnotationRenderer.hitTest(point: localPt, item: $0) }) {
                 NSCursor.pointingHand.set()
             } else {
-                NSCursor.openHand.set()
+                (mode == .imageEditor ? NSCursor.arrow : NSCursor.openHand).set()
             }
         } else {
             NSCursor.crosshair.set()
@@ -1691,6 +1828,12 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func applyResize(handle: ResizeHandle, initial: CGRect, deltaX: CGFloat, deltaY: CGFloat) -> CGRect {
+        if case .ratio = sizing {
+            let corner = handlePoint(handle, in: initial)
+            let anchor = CGPoint(x: 2 * initial.midX - corner.x, y: 2 * initial.midY - corner.y)
+            let point = CGPoint(x: corner.x + deltaX, y: corner.y + deltaY)
+            return sizing.resize(from: anchor, to: point, in: bounds, scale: snapshot.backingScaleFactor) ?? initial
+        }
         var minX = initial.minX
         var maxX = initial.maxX
         var minY = initial.minY

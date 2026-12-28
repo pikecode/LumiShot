@@ -38,11 +38,11 @@
 
 ### Option 1: Download Universal `.dmg` (Recommended)
 1. Download the latest `LumiShot-*-universal.dmg` from [Releases](https://github.com/pikecode/LumiShot/releases/latest) (macOS 14.0+, Apple Silicon & Intel).
-2. Drag `LumiShot.app` into your `Applications` folder.
-3. Because LumiShot is free, open-source, and ad-hoc signed (not notarized with a paid Apple Developer account), clear the Gatekeeper quarantine attribute once in Terminal before first launch:
+2. SHA-256
    ```bash
-   xattr -cr /Applications/LumiShot.app
+   shasum -a 256 -c LumiShot-*-universal.dmg.sha256
    ```
+3. Drag `LumiShot.app` into your `Applications` folder.
 4. Launch LumiShot from Applications, then press **`Option + A` (`⌥A`)** to capture. Grant **Screen & System Audio Recording** permission in **System Settings → Privacy & Security** when prompted.
 
 ### Option 2: Build from Source

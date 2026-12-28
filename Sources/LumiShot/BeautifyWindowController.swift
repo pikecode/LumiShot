@@ -17,8 +17,8 @@ public final class BeautifyWindowController: NSWindowController {
     private let paddingSlider = NSSlider(value: 64, minValue: 16, maxValue: 140, target: nil, action: nil)
     private let cornerSlider = NSSlider(value: 18, minValue: 0, maxValue: 40, target: nil, action: nil)
     private let shadowSlider = NSSlider(value: 0.65, minValue: 0, maxValue: 1.0, target: nil, action: nil)
-    private let chromeCheckbox = NSButton(checkboxWithTitle: "macOS 窗口标题栏", target: nil, action: nil)
-    private let darkChromeCheckbox = NSButton(checkboxWithTitle: "深色标题栏", target: nil, action: nil)
+    private let chromeCheckbox = NSButton(checkboxWithTitle: L10n.tr("macOS 窗口标题栏", "macOS Title Bar"), target: nil, action: nil)
+    private let darkChromeCheckbox = NSButton(checkboxWithTitle: L10n.tr("深色标题栏", "Dark Title Bar"), target: nil, action: nil)
     private var presetButtons: [NSButton] = []
 
     public static func present(cgImage: CGImage) {
@@ -56,7 +56,7 @@ public final class BeautifyWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "LumiShot 一键截图美化"
+        win.title = L10n.tr("LumiShot 一键截图美化", "LumiShot Beautify")
         win.minSize = NSSize(width: 660, height: 500)
         win.center()
         win.isReleasedWhenClosed = false
@@ -117,7 +117,7 @@ public final class BeautifyWindowController: NSWindowController {
         let presetRow = NSStackView()
         presetRow.orientation = .horizontal
         presetRow.spacing = 8
-        let bgLabel = NSTextField(labelWithString: "渐变背景：")
+        let bgLabel = NSTextField(labelWithString: L10n.tr("渐变背景：", "Gradient"))
         bgLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         presetRow.addArrangedSubview(bgLabel)
 
@@ -125,7 +125,7 @@ public final class BeautifyWindowController: NSWindowController {
             let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 32, height: 24))
             btn.isBordered = false
             btn.title = ""
-            btn.toolTip = preset.name
+            btn.toolTip = L10n.tr(preset.name, preset.id.capitalized)
             btn.wantsLayer = true
             btn.layer?.cornerRadius = 6
             btn.layer?.masksToBounds = true
@@ -164,9 +164,9 @@ public final class BeautifyWindowController: NSWindowController {
         cornerSlider.target = self; cornerSlider.action = #selector(controlChanged)
         shadowSlider.target = self; shadowSlider.action = #selector(controlChanged)
 
-        sliderRow.addArrangedSubview(makeLabeledSlider("边距", slider: paddingSlider))
-        sliderRow.addArrangedSubview(makeLabeledSlider("圆角", slider: cornerSlider))
-        sliderRow.addArrangedSubview(makeLabeledSlider("阴影", slider: shadowSlider))
+        sliderRow.addArrangedSubview(makeLabeledSlider(L10n.tr("边距", "Padding"), slider: paddingSlider))
+        sliderRow.addArrangedSubview(makeLabeledSlider(L10n.tr("圆角", "Radius"), slider: cornerSlider))
+        sliderRow.addArrangedSubview(makeLabeledSlider(L10n.tr("阴影", "Shadow"), slider: shadowSlider))
 
         chromeCheckbox.state = .on
         chromeCheckbox.target = self
@@ -190,19 +190,19 @@ public final class BeautifyWindowController: NSWindowController {
         actionRow.addArrangedSubview(spacer)
 
         let pinBtn = ActionButton()
-        pinBtn.title = "桌面贴图"
+        pinBtn.title = L10n.tr("桌面贴图", "Pin")
         pinBtn.bezelStyle = .rounded
         pinBtn.onClick = { [weak self] in self?.pinRendered() }
         actionRow.addArrangedSubview(pinBtn)
 
         let saveBtn = ActionButton()
-        saveBtn.title = "保存美化图..."
+        saveBtn.title = L10n.tr("保存美化图...", "Save Image…")
         saveBtn.bezelStyle = .rounded
         saveBtn.onClick = { [weak self] in self?.saveRendered() }
         actionRow.addArrangedSubview(saveBtn)
 
         let copyBtn = ActionButton()
-        copyBtn.title = "复制到剪贴板"
+        copyBtn.title = L10n.tr("复制到剪贴板", "Copy to Clipboard")
         copyBtn.bezelStyle = .rounded
         copyBtn.keyEquivalent = "\r"
         copyBtn.onClick = { [weak self] in self?.copyRendered() }
@@ -256,15 +256,15 @@ public final class BeautifyWindowController: NSWindowController {
     private func copyRendered() {
         guard let img = renderedImage else { return }
         ImageIOHelper.copyToPasteboard(cgImage: img)
-        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "美化截图")
-        FloatingHUDToast.show("已复制美化截图到剪贴板")
+        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("美化截图", "Beautified Capture"))
+        FloatingHUDToast.show(L10n.tr("已复制美化截图到剪贴板", "Beautified image copied to clipboard"))
     }
 
     private func saveRendered() {
         guard let img = renderedImage else { return }
         if let url = ImageIOHelper.saveWithDialog(cgImage: img, prefix: "LumiShot_Beautify") {
-            CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "美化截图")
-            FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+            CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("美化截图", "Beautified Capture"))
+            FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
         }
     }
 
@@ -277,6 +277,6 @@ public final class BeautifyWindowController: NSWindowController {
         let sz = NSSize(width: max(120, natW * ratio), height: max(120, natH * ratio))
         let sf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         PinWindowManager.shared.pin(cgImage: img, at: CGRect(x: sf.midX - sz.width / 2, y: sf.midY - sz.height / 2, width: sz.width, height: sz.height))
-        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: "美化贴图")
+        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("美化贴图", "Beautified Pin"))
     }
 }

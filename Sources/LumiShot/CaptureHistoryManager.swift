@@ -33,59 +33,95 @@ public final class CaptureHistoryManager {
     private let indexFile: URL
     private var thumbnailCache: [String: NSImage] = [:]
 
-    private init() {
+    private let settings: AppSettingsStore
+    private var generation = UUID()
+    private var dayGenerations: [Date: UUID] = [:]
+
+    struct Request {
+        let date: Date
+        let day: Date
+        let generation: UUID
+        let dayGeneration: UUID?
+    }
+
+    private convenience init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        self.historyDir = appSupport.appendingPathComponent("LumiShot/History", isDirectory: true)
-        self.indexFile = historyDir.appendingPathComponent("index.json")
+        self.init(directory: appSupport.appendingPathComponent("LumiShot/History", isDirectory: true), settings: .shared)
+    }
+
+    init(directory: URL, settings: AppSettingsStore) {
+        self.settings = settings
+        historyDir = directory
+        indexFile = directory.appendingPathComponent("index.json")
         try? FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
         loadFromDisk()
     }
 
     public var historyDirectoryURL: URL { historyDir }
 
-    /// Records a capture in history asynchronously so PNG encoding & disk I/O never stall the main thread.
-    public func record(cgImage: CGImage, sourceLabel: String, pngData: Data? = nil) {
+    var isEnabled: Bool {
+        get { settings.keepCaptureHistory }
+        set {
+            guard newValue != isEnabled else { return }
+            settings.keepCaptureHistory = newValue
+            generation = UUID()
+            dayGenerations.removeAll()
+            notify()
+        }
+    }
+
+    func entries(on day: Date?) -> [CaptureHistoryEntry] {
+        guard let day else { return entries }
+        return entries.filter { Calendar.current.isDate($0.createdAt, inSameDayAs: day) }
+    }
+
+    func request(at date: Date = Date()) -> Request {
+        let day = Calendar.current.startOfDay(for: date)
+        return Request(date: date, day: day, generation: generation, dayGeneration: dayGenerations[day])
+    }
+
+    private func accepts(_ request: Request) -> Bool {
+        isEnabled && request.generation == generation && request.dayGeneration == dayGenerations[request.day]
+    }
+
+    // 在主线程核对清理范围后才将临时文件移入历史目录。
+    @discardableResult
+    func record(cgImage: CGImage, sourceLabel: String, pngData: Data? = nil, request: Request? = nil) -> Task<Void, Never>? {
+        let ticket = request ?? self.request()
+        guard accepts(ticket) else { return nil }
         let id = UUID()
-        let fileName = "\(id.uuidString).png"
-        let dir = historyDir
-        let fileURL = dir.appendingPathComponent(fileName)
-        let width = cgImage.width
-        let height = cgImage.height
-        let createdAt = Date()
-
-        Task.detached(priority: .utility) { [weak self] in
-            let encoded = pngData ?? ImageIOHelper.encodeImage(cgImage: cgImage, format: .png)
-            guard let data = encoded else { return }
+        let entry = CaptureHistoryEntry(id: id, createdAt: ticket.date, width: cgImage.width, height: cgImage.height,
+                                        sourceLabel: sourceLabel, fileName: "\(id.uuidString).png")
+        let temp = historyDir.appendingPathComponent(".\(id.uuidString).tmp")
+        ImageIOHelper.captureActions.enter()
+        return Task {
+            defer { ImageIOHelper.captureActions.leave() }
+            guard accepts(ticket) else { return }
             do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try data.write(to: fileURL, options: .atomic)
-            } catch {
-                return
-            }
-
-            let entry = CaptureHistoryEntry(
-                id: id,
-                createdAt: createdAt,
-                width: width,
-                height: height,
-                sourceLabel: sourceLabel,
-                fileName: fileName
-            )
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.entries.insert(entry, at: 0)
-
-                // Trim old items & remove files + cached thumbs
-                while self.entries.count > self.maxEntries {
-                    let removed = self.entries.removeLast()
-                    try? FileManager.default.removeItem(at: self.fileURL(for: removed))
-                    self.evictCache(for: removed.id)
+                try await Task.detached(priority: .utility) {
+                    guard let data = pngData ?? ImageIOHelper.encodeImage(cgImage: cgImage, format: .png) else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                    try data.write(to: temp, options: .atomic)
+                }.value
+                defer { try? FileManager.default.removeItem(at: temp) }
+                guard accepts(ticket) else { return }
+                var updated = entries + [entry]
+                updated.sort { $0.createdAt > $1.createdAt }
+                let removed = updated.dropFirst(maxEntries)
+                guard !removed.contains(where: { $0.id == id }) else { return }
+                let url = fileURL(for: entry)
+                try FileManager.default.moveItem(at: temp, to: url)
+                do {
+                    try commit(Array(updated.prefix(maxEntries)))
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    throw error
                 }
-
-                self.saveIndex()
-                NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
+                for old in removed { try removeFile(old) }
+            } catch {
+                reportFailure(error)
             }
         }
     }
@@ -128,26 +164,63 @@ public final class CaptureHistoryManager {
     }
 
     public func delete(entry: CaptureHistoryEntry) {
-        try? FileManager.default.removeItem(at: fileURL(for: entry))
-        evictCache(for: entry.id)
-        entries.removeAll(where: { $0.id == entry.id })
-        saveIndex()
-        NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
+        remove(entries.filter { $0.id == entry.id })
     }
 
-    public func clearAll() {
-        for e in entries {
-            try? FileManager.default.removeItem(at: fileURL(for: e))
+    public func clearAll() { clear(on: nil) }
+
+    func clear(on day: Date?) {
+        if let day {
+            dayGenerations[Calendar.current.startOfDay(for: day)] = UUID()
+        } else {
+            generation = UUID()
+            dayGenerations.removeAll()
         }
-        thumbnailCache.removeAll()
-        entries.removeAll()
-        saveIndex()
-        NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: nil)
+        remove(entries(on: day))
     }
 
-    private func evictCache(for id: UUID) {
-        let prefix = id.uuidString
-        thumbnailCache = thumbnailCache.filter { !$0.key.hasPrefix(prefix) }
+    private func remove(_ selected: [CaptureHistoryEntry]) {
+        var removed = Set<UUID>()
+        var failure: Error?
+        for entry in selected {
+            do {
+                try removeFile(entry)
+                removed.insert(entry.id)
+            } catch { failure = error }
+        }
+        do {
+            try commit(entries.filter { !removed.contains($0.id) })
+        } catch {
+            entries.removeAll { removed.contains($0.id) }
+            notify()
+            failure = error
+        }
+        if let failure { reportFailure(failure) }
+    }
+
+    private func removeFile(_ entry: CaptureHistoryEntry) throws {
+        thumbnailCache = thumbnailCache.filter { !$0.key.hasPrefix(entry.id.uuidString) }
+        let url = fileURL(for: entry)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    private func commit(_ updated: [CaptureHistoryEntry]) throws {
+        try JSONEncoder().encode(updated).write(to: indexFile, options: .atomic)
+        entries = updated
+        notify()
+    }
+
+    private func notify() {
+        NotificationCenter.default.post(name: Self.historyDidChangeNotification, object: self)
+    }
+
+    private func reportFailure(_ error: Error) {
+        NSLog("LumiShot history: %@", error.localizedDescription)
+        FloatingHUDToast.show(L10n.tr("更新截图历史失败，请检查历史目录", "History update failed. Check the history folder."), icon: "exclamationmark.triangle")
     }
 
     private func loadFromDisk() {
@@ -156,13 +229,9 @@ public final class CaptureHistoryManager {
             entries = []
             return
         }
-        entries = decoded.filter { FileManager.default.fileExists(atPath: fileURL(for: $0).path) }
-    }
-
-    private func saveIndex() {
-        if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: indexFile, options: .atomic)
-        }
+        entries = decoded.filter {
+            $0.fileName == "\($0.id.uuidString).png" && FileManager.default.fileExists(atPath: fileURL(for: $0).path)
+        }.sorted { $0.createdAt > $1.createdAt }
     }
 }
 
@@ -172,6 +241,9 @@ public final class CaptureHistoryWindowController: NSWindowController {
     public static let shared = CaptureHistoryWindowController()
 
     private let listStack = NSStackView()
+    private let dateMenu = NSPopUpButton()
+    private let clearBtn = ActionButton()
+    private var selectedDay: Date?
     private let countLabel = NSTextField(labelWithString: "")
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -187,7 +259,7 @@ public final class CaptureHistoryWindowController: NSWindowController {
             defer: false
         )
         win.title = L10n.tr("LumiShot 截图历史", "LumiShot Capture History")
-        win.minSize = NSSize(width: 520, height: 360)
+        win.minSize = NSSize(width: 600, height: 360)
         win.center()
         win.isReleasedWhenClosed = false
         super.init(window: win)
@@ -257,6 +329,10 @@ public final class CaptureHistoryWindowController: NSWindowController {
 
         countLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
+        dateMenu.controlSize = .small
+        dateMenu.target = self
+        dateMenu.action = #selector(selectDay)
+        header.addArrangedSubview(dateMenu)
         header.addArrangedSubview(countLabel)
 
         let spacer = NSView()
@@ -272,13 +348,9 @@ public final class CaptureHistoryWindowController: NSWindowController {
         }
         header.addArrangedSubview(openFolderBtn)
 
-        let clearBtn = ActionButton()
-        clearBtn.title = L10n.tr("清空全部历史", "Clear All")
         clearBtn.bezelStyle = .rounded
         clearBtn.controlSize = .small
-        clearBtn.onClick = {
-            CaptureHistoryManager.shared.clearAll()
-        }
+        clearBtn.onClick = { [weak self] in self?.confirmClear() }
         header.addArrangedSubview(clearBtn)
         root.addArrangedSubview(header)
 
@@ -317,6 +389,23 @@ public final class CaptureHistoryWindowController: NSWindowController {
         ])
     }
 
+    @objc private func selectDay() {
+        selectedDay = dateMenu.selectedItem?.representedObject as? Date
+        reloadList()
+    }
+
+    private func confirmClear() {
+        let day = selectedDay
+        let scope = day?.formatted(date: .numeric, time: .omitted) ?? L10n.tr("全部日期", "all dates")
+        let alert = NSAlert()
+        alert.messageText = L10n.tr("清除\(scope)的截图历史？", "Clear capture history for \(scope)?")
+        alert.informativeText = L10n.tr("此操作无法撤销。另存的文件会保留。", "This cannot be undone. Separately saved files are kept.")
+        alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
+        alert.addButton(withTitle: L10n.tr("清除", "Clear")).hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        CaptureHistoryManager.shared.clear(on: day)
+    }
+
     private func reloadList() {
         for v in listStack.arrangedSubviews {
             listStack.removeArrangedSubview(v)
@@ -324,14 +413,25 @@ public final class CaptureHistoryWindowController: NSWindowController {
         }
 
         window?.title = L10n.tr("LumiShot 截图历史", "LumiShot Capture History")
-        let entries = CaptureHistoryManager.shared.entries
-        countLabel.stringValue = L10n.tr("保留最近 \(entries.count) / 20 条截图记录", "Keeping \(entries.count) / 20 recent captures")
+        let history = CaptureHistoryManager.shared
+        var days = Set(history.entries.map { Calendar.current.startOfDay(for: $0.createdAt) })
+        if let selectedDay { days.insert(selectedDay) }
+        dateMenu.removeAllItems()
+        dateMenu.addItem(withTitle: L10n.tr("全部日期", "All Dates"))
+        for day in days.sorted(by: >) {
+            dateMenu.addItem(withTitle: day.formatted(date: .numeric, time: .omitted))
+            dateMenu.lastItem?.representedObject = day
+            if day == selectedDay { dateMenu.select(dateMenu.lastItem) }
+        }
+        let entries = history.entries(on: selectedDay)
+        let status = history.isEnabled ? "" : L10n.tr(" · 已暂停", " · Paused")
+        countLabel.stringValue = L10n.tr("\(entries.count) 条记录", "\(entries.count) captures") + status
+        clearBtn.title = selectedDay == nil ? L10n.tr("清空全部历史", "Clear All") : L10n.tr("清除当天", "Clear Day")
+        clearBtn.isEnabled = !entries.isEmpty
 
         if entries.isEmpty {
-            let empty = NSTextField(labelWithString: L10n.tr(
-                "暂无截图历史。按下 ⌥A 截一张图就会自动保存在这里，再也不怕剪贴板被覆盖。",
-                "No capture history yet. Press ⌥A to take a screenshot and it will be saved here automatically."
-            ))
+            let text = history.isEnabled ? L10n.tr("暂无截图记录", "No captures") : L10n.tr("历史记录已暂停，可在设置中重新开启。", "History is paused. Enable it in Settings.")
+            let empty = NSTextField(labelWithString: text)
             empty.font = NSFont.systemFont(ofSize: 13)
             empty.textColor = .secondaryLabelColor
             listStack.addArrangedSubview(empty)
@@ -416,6 +516,13 @@ public final class CaptureHistoryWindowController: NSWindowController {
                 let sf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
                 PinWindowManager.shared.pin(cgImage: img, at: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h))
             }
+        })
+        btnRow.addArrangedSubview(makeSmallButton(L10n.tr("标注", "Edit")) {
+            guard let image = CaptureHistoryManager.shared.loadCGImage(for: entry) else {
+                FloatingHUDToast.show(L10n.tr("无法读取原图", "Could not load image"), icon: "exclamationmark.triangle")
+                return
+            }
+            ImageAnnotationWindow.present(cgImage: image)
         })
         btnRow.addArrangedSubview(makeSmallButton(L10n.tr("美化", "Beautify")) {
             if let img = CaptureHistoryManager.shared.loadCGImage(for: entry) {

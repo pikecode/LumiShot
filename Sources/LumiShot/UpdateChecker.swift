@@ -45,7 +45,7 @@ public final class UpdateChecker {
                 guard statusCode == 200 else {
                     await MainActor.run {
                         if !silentIfLatest {
-                            self.showCheckFailedAlert(reason: statusCode == 404 ? "尚未发布正式 Release（HTTP 404）" : "GitHub 接口返回状态码 \(statusCode)")
+                            self.showCheckFailedAlert(reason: statusCode == 404 ? L10n.tr("尚未发布正式 Release（HTTP 404）", "No release available (HTTP 404)") : L10n.tr("GitHub 接口返回状态码 \(statusCode)", "GitHub returned HTTP \(statusCode)"))
                         }
                     }
                     return

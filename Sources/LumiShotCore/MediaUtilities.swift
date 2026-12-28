@@ -4,6 +4,24 @@ import AVFoundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// 屏幕内的逻辑点坐标，重新截图时由新快照决定实际像素倍率。
+public struct CaptureRegion {
+    public let displayID: CGDirectDisplayID
+    public let screenSize: CGSize
+    public let rect: CGRect
+
+    public init(displayID: CGDirectDisplayID, screenSize: CGSize, rect: CGRect) {
+        self.displayID = displayID
+        self.screenSize = screenSize
+        self.rect = rect
+    }
+
+    public func matches(displayID: CGDirectDisplayID, screenSize: CGSize) -> Bool {
+        self.displayID == displayID && self.screenSize == screenSize &&
+            !rect.isEmpty && CGRect(origin: .zero, size: screenSize).contains(rect)
+    }
+}
+
 /// Zero-copy pixel reader supporting both BGRA (ScreenCaptureKit little-endian) and RGBA CGImages.
 public final class CGImagePixelReader {
     public let width: Int
@@ -87,6 +105,20 @@ public enum ImageCropper {
 }
 
 public enum VideoToGIFConverter {
+    public static let maxClipSeconds = 30.0
+
+    public struct Clip: Sendable {
+        public let start: Double
+        public let end: Double
+
+        public init?(start: Double, end: Double, duration: Double) {
+            guard duration.isFinite, start.isFinite, end.isFinite, start >= 0,
+                  end <= duration, end - start >= 0.02, end - start <= maxClipSeconds + 1e-9 else { return nil }
+            self.start = start
+            self.end = end
+        }
+    }
+
     public struct ConversionResult: Sendable {
         public let url: URL
         public let wasTruncated: Bool
@@ -98,25 +130,34 @@ public enum VideoToGIFConverter {
         mp4URL: URL,
         fps: Int = 10,
         maxWidth: CGFloat = 960,
-        maxDurationSeconds: Double = 30.0
+        maxDurationSeconds: Double = maxClipSeconds,
+        clip: Clip? = nil
     ) async throws -> ConversionResult {
         let asset = AVURLAsset(url: mp4URL)
         let durationTime = try await asset.load(.duration)
-        let rawSeconds = max(0.2, CMTimeGetSeconds(durationTime))
-        let wasTruncated = rawSeconds > maxDurationSeconds + 0.1
-        let totalSeconds = min(rawSeconds, maxDurationSeconds)
+        let rawSeconds = durationTime.seconds
+        let start = clip?.start ?? 0
+        let end = clip?.end ?? min(rawSeconds, min(maxDurationSeconds, maxClipSeconds))
+        guard maxDurationSeconds.isFinite, maxDurationSeconds > 0, maxWidth.isFinite, maxWidth > 0,
+              Clip(start: start, end: end, duration: rawSeconds) != nil else {
+            throw NSError(domain: "LumiShot", code: -8, userInfo: [NSLocalizedDescriptionKey: L10n.tr("GIF 导出区间无效", "Invalid GIF export range")])
+        }
+        let wasTruncated = clip == nil && end < rawSeconds
+        let totalSeconds = end - start
         let targetFPS = max(4, min(fps, 15))
-        let frameCount = max(2, Int((totalSeconds * Double(targetFPS)).rounded()))
+        let frameCount = max(1, Int((totalSeconds * Double(targetFPS)).rounded()))
 
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.05, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
         generator.maximumSize = CGSize(width: maxWidth, height: maxWidth)
 
-        let outURL = mp4URL.deletingPathExtension().appendingPathExtension("gif")
-        if FileManager.default.fileExists(atPath: outURL.path) {
-            try? FileManager.default.removeItem(at: outURL)
+        let output = try CaptureOutput(to: mp4URL.deletingPathExtension().appendingPathExtension("gif"))
+        let outURL = output.workingURL
+        var completed = false
+        defer {
+            if !completed { try? FileManager.default.removeItem(at: outURL) }
         }
 
         guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.gif.identifier as CFString, frameCount, nil) else {
@@ -129,28 +170,31 @@ public enum VideoToGIFConverter {
         ]
         CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
 
-        let delay = 1.0 / Double(targetFPS)
-        let frameProps: [String: Any] = [
-            kCGImagePropertyGIFDictionary as String: [
-                kCGImagePropertyGIFUnclampedDelayTime as String: delay,
-                kCGImagePropertyGIFDelayTime as String: delay
-            ]
-        ]
-
-        var writtenFrames = 0
+        // 按累计时间取整到 GIF 的百分之一秒，避免逐帧舍入造成总时长漂移。
+        var elapsed = 0
         for i in 0..<frameCount {
-            let t = CMTime(seconds: Double(i) / Double(targetFPS), preferredTimescale: 600)
-            if let cg = try? await generator.image(at: t).image {
-                CGImageDestinationAddImage(dest, cg, frameProps as CFDictionary)
-                writtenFrames += 1
-            }
+            try Task.checkCancellation()
+            let seconds = start + totalSeconds * Double(i) / Double(frameCount)
+            let t = CMTime(seconds: seconds, preferredTimescale: 60000)
+            let image = try await generator.image(at: t).image
+            let next = Int((totalSeconds * 100 * Double(i + 1) / Double(frameCount)).rounded())
+            let delay = Double(next - elapsed) / 100
+            elapsed = next
+            let properties: [String: Any] = [
+                kCGImagePropertyGIFDictionary as String: [
+                    kCGImagePropertyGIFUnclampedDelayTime as String: delay,
+                    kCGImagePropertyGIFDelayTime as String: delay
+                ]
+            ]
+            CGImageDestinationAddImage(dest, image, properties as CFDictionary)
         }
 
-        guard writtenFrames > 0, CGImageDestinationFinalize(dest) else {
-            try? FileManager.default.removeItem(at: outURL)
+        guard CGImageDestinationFinalize(dest) else {
             throw NSError(domain: "LumiShot", code: -2, userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法从视频提取画面帧或写入 GIF 失败", "Failed to extract video frames or finalize GIF")])
         }
-        return ConversionResult(url: outURL, wasTruncated: wasTruncated, exportedSeconds: totalSeconds)
+        let savedURL = try output.finish()
+        completed = true
+        return ConversionResult(url: savedURL, wasTruncated: wasTruncated, exportedSeconds: totalSeconds)
     }
 
     public static func writeGIF(frames: [CGImage], fps: Int, to url: URL) -> Bool {

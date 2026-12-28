@@ -1,5 +1,7 @@
 import Foundation
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import LumiShotCore
 
 var passedCount = 0
@@ -104,6 +106,36 @@ enum LumiShotSelfTestMain {
 func runAllTests() {
 print("Running LumiShotCore Self-Test Suite...")
 
+expect(!VideoSaveFormat.gif.supportsMicrophone, "GIF 不请求麦克风权限")
+if #available(macOS 15.0, *) {
+    expect(VideoSaveFormat.mp4.supportsMicrophone, "macOS 15 及以上支持 MP4 麦克风录制")
+} else {
+    expect(!VideoSaveFormat.mp4.supportsMicrophone, "macOS 14 禁用麦克风采集")
+}
+
+// 同秒并发保存不得覆盖旧文件，也不能残留中间文件。
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let target = dir.appendingPathComponent("截图.png")
+    let first = try CaptureOutput.write(Data([255]), to: target)
+    expect(first == target, "无冲突时使用首选文件名")
+    DispatchQueue.concurrentPerform(iterations: 100) { i in
+        _ = try? CaptureOutput.write(Data([UInt8(i)]), to: target)
+    }
+    let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+    let contents = try files.map { try Data(contentsOf: $0) }
+    let expected = Set((0..<100).map { Data([UInt8($0)]) } + [Data([255])])
+    expect(files.count == 101 && Set(contents) == expected, "100 次并发保存均完成且内容独立")
+    expect((try? Data(contentsOf: target)) == Data([255]), "已有同名文件保持不变")
+    expect(files.contains { $0.lastPathComponent == "截图_100.png" }, "同名输出保留扩展名并递增编号")
+    let invalid = target.appendingPathComponent("不可写.png")
+    expect((try? CaptureOutput.write(Data([1]), to: invalid)) == nil, "目录不可用时返回保存失败")
+} catch {
+    expect(false, "并发保存测试异常 \(error)")
+}
+
 // 1. Default Capture Shortcut (Option + A)
 do {
     let suiteName = "com.lumishot.tests.\(UUID().uuidString)"
@@ -111,6 +143,17 @@ do {
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
     let store = AppSettingsStore(defaults: defaults)
+    expect(store.showCapturePreview, "截图预览默认开启")
+    store.showCapturePreview = false
+    expect(!AppSettingsStore(defaults: defaults).showCapturePreview, "关闭截图预览的偏好在重启后保留")
+    expect(store.combo(for: .repeatCapture)?.displayString == "⌥⇧A", "重复选区默认快捷键")
+    expect(Set(ShortcutAction.allCases.map(\.hotKeyID)).count == ShortcutAction.allCases.count, "全局快捷键编号互不重复")
+    let previousCombo = ShortcutAction.repeatCapture.defaultCombo
+    defaults.set(try! JSONEncoder().encode(["capture": previousCombo]), forKey: "lumishot.shortcuts.v1")
+    let upgraded = AppSettingsStore(defaults: defaults)
+    expect(upgraded.combo(for: .capture) == previousCombo && upgraded.combo(for: .repeatCapture) == nil, "已有自定义快捷键优先于新增默认键")
+    store.setCombo(nil, for: .repeatCapture)
+    expect(AppSettingsStore(defaults: defaults).combo(for: .repeatCapture) == nil, "清除重复选区快捷键后不重新绑定")
     let combo = store.combo(for: .capture)
     expect(combo?.keyCode == 0x00, "Default capture keyCode is ANSI A (0x00)")
     expect(combo?.carbonModifiers == CarbonModifierMask.option, "Default capture modifier is Option")
@@ -124,6 +167,45 @@ do {
     expect(store.combo(for: .capture) == nil, "Conflicting shortcut cleared from previous action")
     let reloaded = AppSettingsStore(defaults: defaults)
     expect(reloaded.combo(for: .scrollingCapture) == custom, "Custom shortcut persists across reload")
+    expect(reloaded.combo(for: .capture) == nil, "被移除的冲突快捷键不在重启后恢复")
+}
+
+do {
+    let size = CGSize(width: 1440, height: 900)
+    let region = CaptureRegion(displayID: 7, screenSize: size, rect: CGRect(x: 12, y: 10, width: 360, height: 220))
+    expect(region.matches(displayID: 7, screenSize: size), "同一显示器使用本地点坐标恢复选区")
+    expect(!region.matches(displayID: 8, screenSize: size), "不在不同显示器恢复选区")
+    expect(!region.matches(displayID: 7, screenSize: CGSize(width: 900, height: 1440)), "屏幕旋转后重新框选")
+    let invalid = CaptureRegion(displayID: 7, screenSize: size, rect: CGRect(x: -1, y: 0, width: 5, height: 10))
+    expect(!invalid.matches(displayID: 7, screenSize: size), "不恢复越界选区")
+}
+
+// 在不同像素倍率下，固定宽高和固定比例都以导出像素为准。
+do {
+    let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+    let selection = CGRect(x: 1080, y: 720, width: 120, height: 80)
+    for scale: CGFloat in [1, 2] {
+        let fixed = SelectionSizing.pixels(801, 601).fit(selection, in: bounds, scale: scale)!
+        expect(fixed.width * scale == 801 && fixed.height * scale == 601 && bounds.contains(fixed), "固定奇数像素并在屏幕边缘平移，倍率 \(scale)")
+        let wide = SelectionSizing.ratio(16, 9).fit(selection, in: bounds, scale: scale)!
+        expect(wide.width * 9 == wide.height * 16 && bounds.contains(wide), "横向比例精确，倍率 \(scale)")
+        let tall = SelectionSizing.ratio(9, 16).fit(selection, in: bounds, scale: scale)!
+        expect(tall.width * 16 == tall.height * 9 && bounds.contains(tall), "竖向比例精确，倍率 \(scale)")
+    }
+    let center = CGPoint(x: 600, y: 400)
+    for dx: CGFloat in [-1, 1] {
+        for dy: CGFloat in [-1, 1] {
+            let far = CGPoint(x: center.x + dx * 1000, y: center.y + dy * 1000)
+            let rect = SelectionSizing.ratio(4, 3).resize(from: center, to: far, in: bounds, scale: 2)!
+            expect(rect.width * 3 == rect.height * 4 && bounds.contains(rect) &&
+                   (dx > 0 ? rect.minX : rect.maxX) == center.x && (dy > 0 ? rect.minY : rect.maxY) == center.y,
+                   "比例缩放保留对角锚点 \(dx), \(dy)")
+        }
+    }
+    expect(SelectionSizing.pixels(1201, 700).fit(selection, in: bounds, scale: 1) == nil, "拒绝超过屏幕像素的宽高")
+    expect(SelectionSizing.pixels(0, 100).fit(selection, in: bounds, scale: 2) == nil, "拒绝零宽度")
+    expect(SelectionSizing.ratio(0, 1).fit(selection, in: bounds, scale: 2) == nil, "拒绝无效比例")
+    expect(SelectionSizing.free.fit(selection, in: bounds, scale: 2) == selection, "解除锁定后保留现有选区")
 }
 
 // 2. Annotation Rendering + Mosaic + Gaussian Blur + HitTest + Translate
@@ -194,6 +276,26 @@ do {
     expect(hist.redo() && hist.items.count == 1, "Second redo reapplies deletion")
 }
 
+// 效果生成失败时，矩形和画笔都必须盖住原图，遮挡之外保持不变。
+do {
+    let base = cgImageFromRGBA([UInt8](repeating: 255, count: 64 * 64 * 4), width: 64, height: 64)
+    let bounds = CGRect(x: 0, y: 0, width: 64, height: 64)
+    for tool in [AnnotationTool.mosaic, .blur] {
+        for rectangular in [true, false] {
+            let ctx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(base, in: bounds)
+            let item = AnnotationItem(tool: tool, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 44, y: 44),
+                                      points: [CGPoint(x: 20, y: 32), CGPoint(x: 44, y: 32)], isRectangularMask: rectangular)
+            AnnotationRenderer.draw(item: item, in: ctx, selectionSize: bounds.size, baseImage: base, mosaicImage: nil)
+            let reader = CGImagePixelReader(cgImage: ctx.makeImage()!)
+            let inner = reader.rgb(atX: 32, y: 32)!
+            let outer = reader.rgb(atX: 0, y: 0)!
+            expect(inner == (0, 0, 0) && outer == (255, 255, 255), "\(tool) 缺失时仅遮挡指定范围，矩形模式 \(rectangular)")
+        }
+    }
+}
+
 // 2b. Vertical Image Cropper + GIF Writer
 do {
     let tall = makeSyntheticImage(width: 200, height: 400, yOffset: 0)
@@ -230,6 +332,59 @@ do {
     let bgraReader = CGImagePixelReader(cgImage: bgraImg)
     let bp = bgraReader.rgb(atX: 0, y: 0)
     expect(bp?.r == 210 && bp?.g == 90 && bp?.b == 45, "Zero-copy PixelReader reads ScreenCaptureKit BGRA little-endian accurately")
+}
+
+// 直接读取导出帧的延时，使用合成时钟避免实际等待。
+func frameDelays(_ data: NSMutableData) -> [Double] {
+    guard let src = CGImageSourceCreateWithData(data, nil) else { return [] }
+    return (0..<CGImageSourceGetCount(src)).compactMap { i -> Double? in
+        let properties = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
+        let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        return gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double
+    }
+}
+
+do {
+    let data = NSMutableData()
+    let dest = CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 0, nil)!
+    let writer = GIFRecordingWriter(destination: dest, fps: 10)
+    let first = makeSyntheticImage(width: 100, height: 80, yOffset: 0)
+    let next = makeSyntheticImage(width: 100, height: 80, yOffset: 50)
+    writer.append(first, pts: 100, now: 0)
+    writer.append(next, pts: 105.25, now: 5.25)
+    writer.setPaused(true, now: 7)
+    writer.setPaused(false, now: 17)
+    writer.append(first, pts: 119, now: 19)
+    writer.setPaused(true, now: 23.5)
+    expect(writer.finish(now: 30), "动态 GIF 写入完成")
+    let delays = frameDelays(data)
+    expect(delays == [5.25, 3.75, 4.5], "静止帧、跨暂停帧和暂停时结束的末帧时长正确")
+    expect(delays.reduce(0, +) == 13.5, "GIF 播放总时长不含暂停时间")
+}
+
+do {
+    let data = NSMutableData()
+    let dest = CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 0, nil)!
+    let writer = GIFRecordingWriter(destination: dest, fps: 10)
+    let frame = makeSyntheticImage(width: 64, height: 48, yOffset: 0)
+    writer.append(frame, pts: .nan, now: 1)
+    writer.setPaused(true, now: 4)
+    writer.setPaused(false, now: 14)
+    expect(writer.finish(now: 711) && writer.frameCount == 2, "超长末帧拆分为可编码的帧")
+    let duration = frameDelays(data).reduce(0, +)
+    expect(abs(duration - 700) < 0.02, "恢复后无新画面时保留末帧有效时长")
+}
+
+do {
+    let data = NSMutableData()
+    let dest = CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 0, nil)!
+    let writer = GIFRecordingWriter(destination: dest, fps: 12)
+    let frame = makeSyntheticImage(width: 32, height: 32, yOffset: 0)
+    for i in 0..<365 {
+        writer.append(frame, pts: Double(i) / 12, now: Double(i) / 12)
+    }
+    expect(writer.isFull && writer.finish(now: 31) && writer.frameCount == 360, "帧数达到上限后不再追加帧")
+    expect(abs(frameDelays(data).reduce(0, +) - 30) < 0.01, "12 帧每秒下连续写入 360 帧，累计误差不超过 0.01 秒")
 }
 
 // 3. One-Click Beautify Renderer
@@ -281,6 +436,24 @@ do {
 
     let thumb = stitcher.makePreviewThumbnail(maxWidth: 120)
     expect(thumb != nil && (thumb?.width ?? 0) == 120, "Live sidebar preview thumbnail downscales cleanly to 120px width")
+}
+
+// 长截图达到上限后保留最后一个完整画面。
+do {
+    let first = makeSyntheticImage(width: 240, height: 300, yOffset: 0)
+    let next = makeSyntheticImage(width: 240, height: 300, yOffset: 150)
+    let stitcher = ImageStitcher(maxTotalHeight: 400)
+    stitcher.appendFrame(first)
+    let duplicate = stitcher.appendFrame(first)
+    expect(duplicate.wasDuplicate && !duplicate.heightLimitReached, "普通重复帧不会触发高度上限")
+    let overflow = stitcher.appendFrame(next)
+    expect(overflow.heightLimitReached && overflow.appendedPixels == 0 && stitcher.makeStitchedImage()?.height == 300, "超限时保留已拼接的完整画面")
+    let exact = ImageStitcher(maxTotalHeight: 450)
+    exact.appendFrame(first)
+    let last = exact.appendFrame(next)
+    expect(last.heightLimitReached && last.totalHeight == 450 && last.appendedPixels == 150, "刚好达到上限的帧正常写入并提示停止")
+    let short = ImageStitcher(maxTotalHeight: 200)
+    expect(short.appendFrame(first).heightLimitReached && short.acceptedFrameCount == 0, "首帧超限时拒绝写入")
 }
 
 // 6. Scrolling Stitcher with Sticky Header & Sticky Footer

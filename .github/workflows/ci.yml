@@ -23,5 +23,8 @@ jobs:
       - name: Run LumiShotCore self-test suite
         run: swift run LumiShotSelfTest
 
+      - name: 运行截图与标注窗口测试
+        run: swift test
+
       - name: Build LumiShot release binary
         run: swift build -c release --product LumiShot

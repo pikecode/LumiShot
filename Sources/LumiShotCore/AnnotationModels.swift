@@ -231,7 +231,7 @@ public enum AnnotationRenderer {
         item: AnnotationItem,
         in ctx: CGContext,
         selectionSize: CGSize,
-        baseImage: CGImage?,
+        baseImage _: CGImage?,
         mosaicImage: CGImage?,
         blurredImage: CGImage? = nil
     ) {
@@ -292,10 +292,10 @@ public enum AnnotationRenderer {
             ctx.strokePath()
 
         case .mosaic:
-            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: mosaicImage ?? baseImage)
+            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: mosaicImage)
 
         case .blur:
-            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: blurredImage ?? mosaicImage ?? baseImage)
+            drawMaskedOverlay(item: item, in: ctx, selectionSize: selectionSize, overlayImage: blurredImage)
 
         case .counter:
             drawCounter(at: item.startPoint, number: item.counterNumber, color: item.color, size: max(24, item.lineWidth * 6.5), in: ctx)
@@ -482,7 +482,7 @@ public enum AnnotationRenderer {
         let pixelWidth = baseImage.width
         let pixelHeight = baseImage.height
         guard pixelWidth > 0, pixelHeight > 0, selectionSize.width > 0, selectionSize.height > 0 else {
-            return baseImage
+            return nil
         }
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -697,7 +697,8 @@ public enum AnnotationRenderer {
         if let overlayImage = overlayImage {
             ctx.draw(overlayImage, in: CGRect(origin: .zero, size: selectionSize))
         } else {
-            ctx.setFillColor(NSColor.gray.withAlphaComponent(0.75).cgColor)
+            // 效果图生成失败时用不透明黑色遮挡，避免回绘原图。
+            ctx.setFillColor(gray: 0, alpha: 1)
             ctx.fill(CGRect(origin: .zero, size: selectionSize))
         }
     }

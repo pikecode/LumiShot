@@ -92,7 +92,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>$APP_VERSION</string>
+    <string>${APP_VERSION%%-*}</string>
     <key>CFBundleVersion</key>
     <string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key>
@@ -115,7 +115,7 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application|LumiShot Local Dev|Apple Development/ {print $2; exit}' || true)"
 fi
 
-if [[ -n "$SIGN_IDENTITY" ]]; then
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   echo "==> Code signing with identity: $SIGN_IDENTITY"
   codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE" 2>/dev/null \
     || codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
@@ -142,10 +142,7 @@ LumiShot 安装说明
 ================
 
 1. 将 LumiShot.app 拖入右侧的 Applications（应用程序）文件夹。
-2. 如果首次打开时 macOS 提示“无法验证开发者”或“已损坏”（因为本项目免费开源、未购买苹果付费公证证书），请打开「终端」执行一次下面这行命令即可解除限制：
-
-   xattr -cr /Applications/LumiShot.app
-
+2. 首次打开前请核对来源和 SHA-256 校验值。若提示已损坏，请停止安装，重新下载或从源码构建。
 3. 打开后点击顶部菜单栏的相机图标，或直接按 Option + A (⌥A) 即可截图！
 4. 首次截图/录屏时，请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 LumiShot。
 TXT
@@ -167,6 +164,7 @@ TXT
   done
   rm -rf "$DMG_STAGE"
   shasum -a 256 "$DMG_PATH" | awk '{print $1 "  " "'"$(basename "$DMG_PATH")"'"}' > "${DMG_PATH}.sha256"
+  (cd "$DIST_DIR" && shasum -a 256 -c "$(basename "$DMG_PATH").sha256")
   echo "==> DMG ready: $DMG_PATH"
   echo "==> SHA256 ready: ${DMG_PATH}.sha256"
 fi

@@ -151,31 +151,31 @@ public final class ScrollingCaptureController {
         ])
         stack.addArrangedSubview(dot)
 
-        let label = NSTextField(labelWithString: "请匀速向下滚动页面...")
+        let label = NSTextField(labelWithString: L10n.tr("请匀速向下滚动页面...", "Scroll down steadily…"))
         label.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         label.textColor = .white
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusLabel = label
         stack.addArrangedSubview(label)
 
-        let autoBtn = makePillButton(title: "自动滚动", tint: .systemBlue) { [weak self] in
+        let autoBtn = makePillButton(title: L10n.tr("自动滚动", "Auto-Scroll"), tint: .systemBlue) { [weak self] in
             self?.toggleAutoScroll()
         }
         autoScrollButton = autoBtn
         stack.addArrangedSubview(autoBtn)
 
-        let pBtn = makePillButton(title: "暂停", tint: .systemOrange) { [weak self] in
+        let pBtn = makePillButton(title: L10n.tr("暂停", "Pause"), tint: .systemOrange) { [weak self] in
             self?.togglePause()
         }
         pauseButton = pBtn
         stack.addArrangedSubview(pBtn)
 
-        let finishBtn = makePillButton(title: "完成", tint: .systemGreen) { [weak self] in
+        let finishBtn = makePillButton(title: L10n.tr("完成", "Done"), tint: .systemGreen) { [weak self] in
             self?.finishCapture()
         }
         stack.addArrangedSubview(finishBtn)
 
-        let cancelBtn = makePillButton(title: "取消", tint: .systemRed) { [weak self] in
+        let cancelBtn = makePillButton(title: L10n.tr("取消", "Cancel"), tint: .systemRed) { [weak self] in
             self?.cancelCapture()
         }
         stack.addArrangedSubview(cancelBtn)
@@ -249,13 +249,26 @@ public final class ScrollingCaptureController {
             // Perform thread-safe stitching off main actor to keep scrolling buttery smooth
             let (update, previewThumb) = await Task.detached(priority: .userInitiated) { () -> (ImageStitcher.StitchUpdate, CGImage?) in
                 let upd = stitcher.appendFrame(cgImg)
-                let thumb = (!upd.wasDuplicate && !upd.matchFailed) ? stitcher.makePreviewThumbnail(maxWidth: 260) : nil
+                let thumb = upd.appendedPixels > 0 ? stitcher.makePreviewThumbnail(maxWidth: 260) : nil
                 return (upd, thumb)
             }.value
 
             await MainActor.run { [weak self] in
-                guard let self, self.isActive else { return }
-                if update.matchFailed {
+                guard let self, self.isActive, !Task.isCancelled else { return }
+                if let thumb = previewThumb {
+                    self.sidebarPreviewPanel?.update(thumbnail: thumb, totalHeight: update.totalHeight, frameCount: update.frameCount)
+                }
+                if update.heightLimitReached {
+                    self.stopAutoScroll()
+                    self.captureTimer?.invalidate()
+                    self.isPaused = true
+                    self.pauseButton?.isEnabled = false
+                    self.autoScrollButton?.isEnabled = false
+                    self.statusLabel?.textColor = .systemOrange
+                    self.statusLabel?.stringValue = update.frameCount > 0
+                        ? L10n.tr("已达高度上限，点击完成", "Height limit. Click Done")
+                        : L10n.tr("选区过高，请取消重选", "Too tall. Cancel and retry")
+                } else if update.matchFailed {
                     self.statusLabel?.textColor = .systemOrange
                     self.statusLabel?.stringValue = L10n.tr("滚动过快或遇空白区，请放慢或略微回滚", "Scrolling too fast or blank area—slow down slightly")
                 } else if update.wasDuplicate {
@@ -270,9 +283,6 @@ public final class ScrollingCaptureController {
                     self.consecutiveDuplicateCount = 0
                     self.statusLabel?.textColor = .white
                     self.statusLabel?.stringValue = L10n.tr("已拼接 \(update.frameCount) 帧 · 高度 \(update.totalHeight)px", "Stitched \(update.frameCount) frames · \(update.totalHeight)px")
-                    if let thumb = previewThumb {
-                        self.sidebarPreviewPanel?.update(thumbnail: thumb, totalHeight: update.totalHeight, frameCount: update.frameCount)
-                    }
                 }
             }
         }
@@ -282,11 +292,11 @@ public final class ScrollingCaptureController {
         isPaused.toggle()
         if isPaused {
             stopAutoScroll()
-            pauseButton?.title = "继续"
-            statusLabel?.stringValue = "已暂停 · 高度 \(Int(stitcher.currentSize.height))px"
+            pauseButton?.title = L10n.tr("继续", "Resume")
+            statusLabel?.stringValue = L10n.tr("已暂停 · 高度 \(Int(stitcher.currentSize.height))px", "Paused · \(Int(stitcher.currentSize.height))px")
         } else {
-            pauseButton?.title = "暂停"
-            statusLabel?.stringValue = "继续向下滚动页面..."
+            pauseButton?.title = L10n.tr("暂停", "Pause")
+            statusLabel?.stringValue = L10n.tr("继续向下滚动页面...", "Keep scrolling down…")
         }
     }
 
@@ -297,10 +307,10 @@ public final class ScrollingCaptureController {
         }
         guard PermissionManager.hasAccessibilityPermission else {
             let alert = NSAlert()
-            alert.messageText = "自动滚动需要“辅助功能”权限"
-            alert.informativeText = "手动滚动页面无需此权限，可直接用触控板或鼠标滚轮向下滚动。\n\n如需一键自动滚动，请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "改为手动滚动")
+            alert.messageText = L10n.tr("自动滚动需要“辅助功能”权限", "Auto-scroll requires Accessibility access")
+            alert.informativeText = L10n.tr("手动滚动页面无需此权限，可直接用触控板或鼠标滚轮向下滚动。\n\n如需一键自动滚动，请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 LumiShot。", "You can scroll manually with your trackpad or mouse without this permission.\n\nFor auto-scroll, allow LumiShot in System Settings → Privacy & Security → Accessibility.")
+            alert.addButton(withTitle: L10n.tr("打开系统设置", "Open System Settings"))
+            alert.addButton(withTitle: L10n.tr("改为手动滚动", "Scroll Manually"))
             NSApp.activate(ignoringOtherApps: true)
             if alert.runModal() == .alertFirstButtonReturn {
                 PermissionManager.requestAccessibilityPermission()
@@ -310,10 +320,10 @@ public final class ScrollingCaptureController {
         }
 
         isPaused = false
-        pauseButton?.title = "暂停"
+        pauseButton?.title = L10n.tr("暂停", "Pause")
         isAutoScrolling = true
         consecutiveDuplicateCount = 0
-        autoScrollButton?.title = "停止自动"
+        autoScrollButton?.title = L10n.tr("停止自动", "Stop Auto")
         autoScrollButton?.layer?.backgroundColor = NSColor.systemPurple.cgColor
 
         // Move pointer to center of region so scroll events target the scrollable view
@@ -335,7 +345,7 @@ public final class ScrollingCaptureController {
         isAutoScrolling = false
         autoScrollTimer?.invalidate()
         autoScrollTimer = nil
-        autoScrollButton?.title = "自动滚动"
+        autoScrollButton?.title = L10n.tr("自动滚动", "Auto-Scroll")
         autoScrollButton?.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.85).cgColor
     }
 
@@ -348,7 +358,6 @@ public final class ScrollingCaptureController {
             FloatingHUDToast.show(L10n.tr("未捕获到长截图内容", "No scrolling screenshot captured"), icon: "exclamationmark.circle")
             return
         }
-        CaptureHistoryManager.shared.record(cgImage: img, sourceLabel: L10n.tr("滚动长截图", "Scrolling Capture"))
         LongImagePreviewController.present(cgImage: img)
     }
 
@@ -384,7 +393,7 @@ public final class ScrollingCaptureController {
 private final class ScrollingSidebarPreviewPanel: NSPanel {
     private let scrollView = NSScrollView()
     private let imageView = NSImageView()
-    private let footerLabel = NSTextField(labelWithString: "实时预览")
+    private let footerLabel = NSTextField(labelWithString: L10n.tr("实时预览", "Live Preview"))
 
     init(near targetRect: CGRect) {
         let panelW: CGFloat = 148
@@ -438,7 +447,7 @@ private final class ScrollingSidebarPreviewPanel: NSPanel {
             stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
         ])
 
-        let title = NSTextField(labelWithString: "长图实时预览")
+        let title = NSTextField(labelWithString: L10n.tr("长图实时预览", "Live Preview"))
         title.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         title.textColor = NSColor.white.withAlphaComponent(0.85)
         title.alignment = .center
@@ -472,22 +481,23 @@ private final class ScrollingSidebarPreviewPanel: NSPanel {
         imageView.frame = NSRect(x: 0, y: 0, width: displayW, height: displayH)
         // Auto scroll to bottom so user always sees the newly stitched section
         imageView.scroll(NSPoint(x: 0, y: 0))
-        footerLabel.stringValue = "\(frameCount) 帧 · \(totalHeight)px"
+        footerLabel.stringValue = L10n.tr("\(frameCount) 帧 · \(totalHeight)px", "\(frameCount) frames · \(totalHeight)px")
     }
 }
 
 /// Pure AppKit interactive preview window for completed scrolling screenshots.
 @MainActor
-private final class LongImagePreviewController: NSWindowController {
+final class LongImagePreviewController: NSWindowController {
     private static var openControllers: [LongImagePreviewController] = []
 
     private let originalImage: CGImage
     private var croppedImage: CGImage
+    private var recordedCrop = false
     private var closeObserver: NSObjectProtocol?
     private let scrollView = NSScrollView()
     private let imageView = NSImageView()
     private let dimLabel = NSTextField(labelWithString: "")
-    private let fitCheckbox = NSButton(checkboxWithTitle: "适应窗口宽度", target: nil, action: nil)
+    private let fitCheckbox = NSButton(checkboxWithTitle: L10n.tr("适应窗口宽度", "Fit Width"), target: nil, action: nil)
     private let trimTopSlider = NSSlider(value: 0, minValue: 0, maxValue: 0.35, target: nil, action: nil)
     private let trimBottomSlider = NSSlider(value: 0, minValue: 0, maxValue: 0.35, target: nil, action: nil)
 
@@ -519,7 +529,7 @@ private final class LongImagePreviewController: NSWindowController {
         }
     }
 
-    private init(cgImage: CGImage) {
+    init(cgImage: CGImage) {
         self.originalImage = cgImage
         self.croppedImage = cgImage
         let screenH = NSScreen.main?.visibleFrame.height ?? 850
@@ -532,7 +542,7 @@ private final class LongImagePreviewController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = "长截图预览 (\(cgImage.width) × \(cgImage.height)px)"
+        window.title = L10n.tr("长截图预览 (\(cgImage.width) × \(cgImage.height)px)", "Scrolling Capture (\(cgImage.width) × \(cgImage.height)px)")
         window.minSize = NSSize(width: 540, height: 360)
         window.center()
         window.isReleasedWhenClosed = false
@@ -581,27 +591,27 @@ private final class LongImagePreviewController: NSWindowController {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         topBar.addArrangedSubview(spacer)
 
-        let beautifyBtn = NSButton(title: "一键美化", target: self, action: #selector(beautifyImage))
+        let beautifyBtn = NSButton(title: L10n.tr("一键美化", "Beautify"), target: self, action: #selector(beautifyImage))
         beautifyBtn.bezelStyle = .rounded
         beautifyBtn.controlSize = .small
         topBar.addArrangedSubview(beautifyBtn)
 
-        let ocrBtn = NSButton(title: "OCR 文字", target: self, action: #selector(runOCR))
+        let ocrBtn = NSButton(title: L10n.tr("OCR 文字", "OCR"), target: self, action: #selector(runOCR))
         ocrBtn.bezelStyle = .rounded
         ocrBtn.controlSize = .small
         topBar.addArrangedSubview(ocrBtn)
 
-        let pinBtn = NSButton(title: "贴图", target: self, action: #selector(pinImage))
+        let pinBtn = NSButton(title: L10n.tr("贴图", "Pin"), target: self, action: #selector(pinImage))
         pinBtn.bezelStyle = .rounded
         pinBtn.controlSize = .small
         topBar.addArrangedSubview(pinBtn)
 
-        let saveBtn = NSButton(title: "保存", target: self, action: #selector(saveImage))
+        let saveBtn = NSButton(title: L10n.tr("保存", "Save"), target: self, action: #selector(saveImage))
         saveBtn.bezelStyle = .rounded
         saveBtn.controlSize = .small
         topBar.addArrangedSubview(saveBtn)
 
-        let copyBtn = NSButton(title: "复制", target: self, action: #selector(copyImage))
+        let copyBtn = NSButton(title: L10n.tr("复制", "Copy"), target: self, action: #selector(copyImage))
         copyBtn.bezelStyle = .rounded
         copyBtn.controlSize = .small
         copyBtn.keyEquivalent = "\r"
@@ -615,7 +625,7 @@ private final class LongImagePreviewController: NSWindowController {
         trimBar.spacing = 10
         trimBar.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 8, right: 14)
 
-        let topLbl = NSTextField(labelWithString: "裁掉顶部：")
+        let topLbl = NSTextField(labelWithString: L10n.tr("裁掉顶部：", "Trim Top"))
         topLbl.font = NSFont.systemFont(ofSize: 11.5)
         topLbl.textColor = .secondaryLabelColor
         trimBar.addArrangedSubview(topLbl)
@@ -627,7 +637,7 @@ private final class LongImagePreviewController: NSWindowController {
         trimTopSlider.widthAnchor.constraint(equalToConstant: 120).isActive = true
         trimBar.addArrangedSubview(trimTopSlider)
 
-        let botLbl = NSTextField(labelWithString: "裁掉底部：")
+        let botLbl = NSTextField(labelWithString: L10n.tr("裁掉底部：", "Trim Bottom"))
         botLbl.font = NSFont.systemFont(ofSize: 11.5)
         botLbl.textColor = .secondaryLabelColor
         trimBar.addArrangedSubview(botLbl)
@@ -639,7 +649,7 @@ private final class LongImagePreviewController: NSWindowController {
         trimBottomSlider.widthAnchor.constraint(equalToConstant: 120).isActive = true
         trimBar.addArrangedSubview(trimBottomSlider)
 
-        let resetTrimBtn = NSButton(title: "重置裁边", target: self, action: #selector(resetTrim))
+        let resetTrimBtn = NSButton(title: L10n.tr("重置裁边", "Reset"), target: self, action: #selector(resetTrim))
         resetTrimBtn.bezelStyle = .rounded
         resetTrimBtn.controlSize = .mini
         trimBar.addArrangedSubview(resetTrimBtn)
@@ -690,9 +700,15 @@ private final class LongImagePreviewController: NSWindowController {
     @objc private func trimSliderChanged() {
         let top = CGFloat(trimTopSlider.doubleValue)
         let bot = CGFloat(trimBottomSlider.doubleValue)
-        croppedImage = ImageCropper.cropVertical(image: originalImage, trimTopRatio: top, trimBottomRatio: bot) ?? originalImage
+        applyTrim(top: top, bottom: bot)
+    }
+
+    func applyTrim(top: CGFloat, bottom: CGFloat) {
+        guard let trimmed = ImageCropper.cropVertical(image: originalImage, trimTopRatio: top, trimBottomRatio: bottom) else { return }
+        recordedCrop = false
+        croppedImage = trimmed
         dimLabel.stringValue = "\(croppedImage.width) × \(croppedImage.height) px"
-        window?.title = "长截图预览 (\(croppedImage.width) × \(croppedImage.height)px)"
+        window?.title = L10n.tr("长截图预览 (\(croppedImage.width) × \(croppedImage.height)px)", "Scrolling Capture (\(croppedImage.width) × \(croppedImage.height)px)")
         imageView.image = NSImage(cgImage: croppedImage, size: NSSize(width: croppedImage.width, height: croppedImage.height))
         updateImageLayout()
     }
@@ -734,17 +750,25 @@ private final class LongImagePreviewController: NSWindowController {
                 let text = try await OCRService.recognizeText(in: img)
                 await MainActor.run {
                     if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        FloatingHUDToast.show("未识别到文字", icon: "exclamationmark.circle")
+                        FloatingHUDToast.show(L10n.tr("未识别到文字", "No text detected"), icon: "exclamationmark.circle")
                     } else {
-                        TextResultWindowController.present(title: "长截图 OCR 识别结果", text: text, previewImage: img)
+                        TextResultWindowController.present(title: L10n.tr("长截图 OCR 识别结果", "Scrolling Capture OCR Result"), text: text, previewImage: img)
                     }
                 }
             } catch {
                 await MainActor.run {
-                    FloatingHUDToast.show("OCR 识别失败", icon: "xmark.circle")
+                    FloatingHUDToast.show(L10n.tr("OCR 识别失败", "OCR failed"), icon: "xmark.circle")
                 }
             }
         }
+    }
+
+    @discardableResult
+    func recordCrop(pngData: Data? = nil, history: CaptureHistoryManager? = nil) -> Task<Void, Never>? {
+        guard !recordedCrop else { return nil }
+        let task = (history ?? .shared).record(cgImage: croppedImage, sourceLabel: L10n.tr("滚动长截图", "Scrolling Capture"), pngData: pngData)
+        recordedCrop = task != nil
+        return task
     }
 
     @objc private func pinImage() {
@@ -756,16 +780,18 @@ private final class LongImagePreviewController: NSWindowController {
         let sf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = CGRect(x: sf.midX - size.width / 2, y: sf.midY - size.height / 2, width: size.width, height: size.height)
         PinWindowManager.shared.pin(cgImage: croppedImage, at: frame)
+        recordCrop()
     }
 
     @objc private func saveImage() {
         if let url = ImageIOHelper.saveWithDialog(cgImage: croppedImage, prefix: "LumiShot_Long") {
-            FloatingHUDToast.show("已保存：\(url.lastPathComponent)")
+            recordCrop()
+            FloatingHUDToast.show(L10n.tr("已保存：\(url.lastPathComponent)", "Saved: \(url.lastPathComponent)"))
         }
     }
 
     @objc private func copyImage() {
-        ImageIOHelper.copyToPasteboard(cgImage: croppedImage)
-        FloatingHUDToast.show("已复制长截图到剪贴板")
+        recordCrop(pngData: ImageIOHelper.copyToPasteboard(cgImage: croppedImage))
+        FloatingHUDToast.show(L10n.tr("已复制长截图到剪贴板", "Scrolling capture copied to clipboard"))
     }
 }

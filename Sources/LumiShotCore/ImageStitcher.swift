@@ -12,6 +12,7 @@ public final class ImageStitcher: @unchecked Sendable {
         public let wasDuplicate: Bool
         public let matchFailed: Bool
         public let matchConfidence: Double
+        public fileprivate(set) var heightLimitReached = false
     }
 
     private struct GrayFrame {
@@ -78,6 +79,9 @@ public final class ImageStitcher: @unchecked Sendable {
     private func appendFrameLocked(_ image: CGImage) -> StitchUpdate {
         let width = image.width
         let height = image.height
+        let limit = StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount,
+                                 wasDuplicate: false, matchFailed: false, matchConfidence: 0, heightLimitReached: true)
+        guard height <= maxTotalHeight, canvasHeight < maxTotalHeight else { return limit }
         guard width >= 16, height >= 24 else {
             return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: true, matchFailed: false, matchConfidence: 0)
         }
@@ -104,7 +108,7 @@ public final class ImageStitcher: @unchecked Sendable {
             thumbFooterRows = 0
             appendDownsampledRowsToThumbnail(fromRGBA: rgba, srcWidth: width, startRow: 0, endRow: height)
 
-            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: 1.0)
+            return StitchUpdate(appendedPixels: height, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: 1.0, heightLimitReached: canvasHeight == maxTotalHeight)
         }
 
         guard let prevGray = lastFrameGray else {
@@ -160,9 +164,12 @@ public final class ImageStitcher: @unchecked Sendable {
         }
 
         let deltaY = shift.deltaY
-        guard canvasHeight + deltaY <= maxTotalHeight else {
-            return StitchUpdate(appendedPixels: 0, totalHeight: canvasHeight, frameCount: _acceptedFrameCount, wasDuplicate: false, matchFailed: false, matchConfidence: shift.confidence)
-        }
+        // 在修改画布前计入固定底栏的高度变化。
+        let newContentEndRow = height - stickyBottom
+        let newContentStartRow = max(stickyTop, newContentEndRow - deltaY)
+        let actualAppended = max(0, newContentEndRow - newContentStartRow)
+        let oldFooter = _acceptedFrameCount == 1 ? stickyBottom : detectedFooterHeight
+        guard canvasHeight - oldFooter + actualAppended + stickyBottom <= maxTotalHeight else { return limit }
 
         // 3. Stitch newly revealed rows into canvas
         let rowBytes = width * 4
@@ -190,10 +197,6 @@ public final class ImageStitcher: @unchecked Sendable {
         }
 
         // The newly revealed body rows in `curr` are the last `deltaY` rows before `stickyBottom`
-        let newContentEndRow = height - stickyBottom
-        let newContentStartRow = max(stickyTop, newContentEndRow - deltaY)
-        let actualAppended = max(0, newContentEndRow - newContentStartRow)
-
         if actualAppended > 0 {
             let startByte = newContentStartRow * rowBytes
             let endByte = newContentEndRow * rowBytes
@@ -225,7 +228,8 @@ public final class ImageStitcher: @unchecked Sendable {
             frameCount: _acceptedFrameCount,
             wasDuplicate: false,
             matchFailed: false,
-            matchConfidence: shift.confidence
+            matchConfidence: shift.confidence,
+            heightLimitReached: canvasHeight == maxTotalHeight
         )
     }
 

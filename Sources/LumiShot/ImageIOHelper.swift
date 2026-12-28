@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 import LumiShotCore
 
 public enum ImageIOHelper {
+    // 退出前等待截图和再次标注的异步保存完成。
+    static let captureActions = DispatchGroup()
+
     /// Copies a CGImage to the general pasteboard as a single pasteboard item containing PNG + TIFF representations.
     /// Returns the encoded PNG data so callers (e.g. CaptureHistoryManager) can reuse it without double-encoding.
     @discardableResult
@@ -107,42 +110,19 @@ public enum ImageIOHelper {
     }
 
     @MainActor
-    public static func saveDirectly(cgImage: CGImage, prefix: String = "LumiShot", playSound: Bool = true) -> URL? {
-        let settings = AppSettingsStore.shared
-        let url = settings.defaultFileURL(prefix: prefix, ext: settings.imageFormat.rawValue)
-        guard let data = encodeImage(cgImage: cgImage, format: settings.imageFormat) else { return nil }
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            if playSound && settings.playCaptureSound {
-                NSSound(named: NSSound.Name("Glass"))?.play()
-            }
-            return url
-        } catch {
-            return nil
-        }
-    }
-
-    /// Saves a CGImage directly to the default save directory on a background queue (non-blocking).
-    public static func saveDirectlyInBackground(cgImage: CGImage, prefix: String = "LumiShot", pngData: Data? = nil) {
+    public static func saveDirectly(cgImage: CGImage, prefix: String = "LumiShot", playSound: Bool = true, pngData: Data? = nil) async -> URL? {
         let settings = AppSettingsStore.shared
         let format = settings.imageFormat
         let url = settings.defaultFileURL(prefix: prefix, ext: format.rawValue)
-        Task.detached(priority: .utility) {
-            let data: Data?
-            if format == .png, let existing = pngData {
-                data = existing
-            } else {
-                data = encodeImage(cgImage: cgImage, format: format)
-            }
-            guard let data else { return }
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-            } catch {
-                // Ignore background auto-save failure silently
-            }
+        let result = await Task.detached(priority: .userInitiated) { () -> URL? in
+            let cached = format == .png ? pngData : nil
+            guard let data = cached ?? encodeImage(cgImage: cgImage, format: format) else { return nil }
+            return try? CaptureOutput.write(data, to: url)
+        }.value
+        if result != nil && playSound && settings.playCaptureSound {
+            NSSound(named: NSSound.Name("Glass"))?.play()
         }
+        return result
     }
 }
 
