@@ -107,4 +107,17 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(source.dataProvider?.data) as Data, original)
     }
 
+    @MainActor
+    func testBeautifyWindowDoesNotExpandFor4KImage() throws {
+        let screen = try display()
+        let huge = try image(width: 3840, height: 2160)
+        let controller = BeautifyWindowController(cgImage: huge, screen: screen)
+        let win = try XCTUnwrap(controller.window)
+        defer { win.close() }
+        win.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(win.frame.width, min(940, screen.visibleFrame.width))
+        XCTAssertLessThanOrEqual(win.frame.height, min(740, screen.visibleFrame.height))
+        XCTAssertGreaterThanOrEqual(win.frame.width, 680)
+    }
+
 }

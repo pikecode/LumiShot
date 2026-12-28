@@ -103,11 +103,11 @@ public enum BeautifyRenderer {
         // Scale visual metrics proportionally if image is very large (Retina)
         let scale = max(1.0, min(2.5, max(imgW, imgH) / 900.0))
         let pad = (config.padding * scale).rounded()
-        let corner = (config.cornerRadius * scale).rounded()
         let chromeH: CGFloat = config.showWindowChrome ? (32.0 * scale).rounded() : 0
 
         let cardW = imgW
         let cardH = imgH + chromeH
+        let corner = min((config.cornerRadius * scale).rounded(), floor(min(cardW, cardH) / 2.0))
         let outW = Int((cardW + pad * 2).rounded())
         let outH = Int((cardH + pad * 2).rounded())
 

@@ -569,6 +569,14 @@ do {
     expect(VideoToGIFConverter.Clip.formattedLimit(12.5001) == "12.5", "Trailing fractional zeros trimmed cleanly")
 }
 
+// 10. BeautifyRenderer small image corner clamping
+do {
+    let tiny = makeSyntheticImage(width: 24, height: 16, yOffset: 0)
+    let cfg = BeautifyConfig(padding: 20, cornerRadius: 40, shadowIntensity: 0.5, showWindowChrome: false)
+    let out = BeautifyRenderer.render(image: tiny, config: cfg)
+    expect(out != nil && out!.width == 64 && out!.height == 56, "BeautifyRenderer clamps large cornerRadius on tiny images cleanly")
+}
+
 print("\nSummary: \(passedCount) passed, \(failedCount) failed.")
 exit(failedCount == 0 ? 0 : 1)
 }
