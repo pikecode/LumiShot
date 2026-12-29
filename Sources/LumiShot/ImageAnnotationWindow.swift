@@ -18,15 +18,15 @@ final class ImageAnnotationWindow: NSWindow, NSWindowDelegate {
         let scale = screen.backingScaleFactor
         let size = CGSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
         let visible = screen.visibleFrame
-        let header: CGFloat = 86
-        let frame = CGRect(x: 0, y: 0, width: min(visible.width * 0.9, max(660, size.width + 24)),
-                           height: min(visible.height * 0.85, max(400, size.height + header + 24)))
+        let header: CGFloat = 104
+        let frame = CGRect(x: 0, y: 0, width: min(visible.width * 0.9, max(700, size.width + 24)),
+                           height: min(visible.height * 0.85, max(420, size.height + header + 24)))
         super.init(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
                    backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         delegate = self
         title = L10n.tr("再次标注", "Annotate Image") + "  ·  \(cgImage.width) × \(cgImage.height) px"
-        minSize = NSSize(width: 620, height: 300)
+        minSize = NSSize(width: 680, height: 320)
         level = .floating
         acceptsMouseMovedEvents = true
         setFrameOrigin(NSPoint(x: visible.midX - self.frame.width / 2, y: visible.midY - self.frame.height / 2))

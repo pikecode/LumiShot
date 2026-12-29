@@ -97,6 +97,7 @@ public enum PermissionManager {
         alert.alertStyle = .informational
         alert.addButton(withTitle: L10n.tr("打开系统设置", "Open System Settings"))
         alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
+        alert.window.level = .floating
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             openScreenRecordingSettings()

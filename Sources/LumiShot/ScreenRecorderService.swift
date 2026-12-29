@@ -64,8 +64,16 @@ public final class ScreenRecorderController: NSObject {
     }
 
     func chooseWindow() {
-        guard !isRecording, !isStarting, !isFinishing,
-              PermissionManager.ensureScreenRecordingPermissionWithAlert() else { return }
+        if isRecording {
+            hudPanel?.orderFrontRegardless()
+            FloatingHUDToast.show(L10n.tr("正在录屏中，请先停止当前录屏", "Recording is already in progress"), icon: "record.circle.fill")
+            return
+        }
+        guard !isStarting, !isFinishing else {
+            FloatingHUDToast.show(L10n.tr("正在准备或保存录屏，请稍候", "Preparing or saving recording…"), icon: "hourglass")
+            return
+        }
+        guard PermissionManager.ensureScreenRecordingPermissionWithAlert() else { return }
         isStarting = true
         Task {
             do {
@@ -92,6 +100,7 @@ public final class ScreenRecorderController: NSObject {
                 alert.accessoryView = menu
                 alert.addButton(withTitle: L10n.tr("开始录制", "Record"))
                 alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
+                alert.window.level = .floating
                 NSApp.activate(ignoringOtherApps: true)
                 let choice = alert.runModal()
                 isStarting = false
@@ -101,7 +110,11 @@ public final class ScreenRecorderController: NSObject {
                 startRecording(regionAppKitRect: ScreenCoordinateConverter.cgToAppKit(window.frame), target: .window(window.windowID, pid))
             } catch {
                 isStarting = false
-                NSAlert(error: error).runModal()
+                NSLog("LumiShot chooseWindow error: %@", String(describing: error))
+                let alert = NSAlert(error: error)
+                alert.window.level = .floating
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
             }
         }
     }
@@ -124,7 +137,15 @@ public final class ScreenRecorderController: NSObject {
             FloatingHUDToast.show(L10n.tr("正在保存上一段录屏", "Saving the previous recording"), icon: "hourglass")
             return
         }
-        guard !isRecording, !isStarting else { return }
+        if isRecording {
+            hudPanel?.orderFrontRegardless()
+            FloatingHUDToast.show(L10n.tr("正在录屏中，请点击悬浮条或菜单栏停止", "Recording is already in progress"), icon: "record.circle.fill")
+            return
+        }
+        guard !isStarting else {
+            FloatingHUDToast.show(L10n.tr("正在准备录屏…", "Starting recording…"), icon: "hourglass")
+            return
+        }
         guard PermissionManager.ensureScreenRecordingPermissionWithAlert() else { return }
 
         CapturePreviewPanel.dismissScreenshot()
@@ -327,44 +348,79 @@ public final class ScreenRecorderController: NSObject {
                 config.pixelFormat = kCVPixelFormatType_32BGRA
                 config.queueDepth = 6
 
-                let handler = try RecordingStreamOutput(
-                    outputURL: outputURL,
-                    format: currentFormat,
-                    width: pixelW,
-                    height: pixelH,
-                    fps: targetFPS,
-                    recordSystemAudio: config.capturesAudio,
-                    recordMicrophone: enableMic && currentFormat == .mp4
-                )
-                handler.onStreamStoppedWithError = { [weak controller = self] err in
-                    Task { @MainActor in
-                        controller?.handleExternalStreamStop(error: err)
+                @MainActor
+                func makeAndStartStream(captureSystemAudio: Bool) async throws -> (SCStream, RecordingStreamOutput) {
+                    config.capturesAudio = captureSystemAudio
+                    let handler = try RecordingStreamOutput(
+                        outputURL: outputURL,
+                        format: currentFormat,
+                        width: pixelW,
+                        height: pixelH,
+                        fps: targetFPS,
+                        recordSystemAudio: captureSystemAudio,
+                        recordMicrophone: enableMic && currentFormat == .mp4
+                    )
+                    handler.onStreamStoppedWithError = { [weak controller = self] err in
+                        Task { @MainActor in
+                            controller?.handleExternalStreamStop(error: err)
+                        }
                     }
+                    handler.onGIFFrameLimitReached = { [weak controller = self] in
+                        Task { @MainActor in
+                            guard let controller, controller.isRecording else { return }
+                            FloatingHUDToast.show(L10n.tr("已达 GIF 最长录制上限，正在自动保存...", "GIF frame limit reached, saving automatically..."), icon: "hourglass", duration: 2.5)
+                            controller.stopRecording(discard: false)
+                        }
+                    }
+
+                    let scStream = SCStream(filter: filter, configuration: config, delegate: handler)
+                    let videoQueue = DispatchQueue(label: "com.lumishot.recorder.video", qos: .userInitiated)
+                    try scStream.addStreamOutput(handler, type: .screen, sampleHandlerQueue: videoQueue)
+
+                    if captureSystemAudio {
+                        let audioQueue = DispatchQueue(label: "com.lumishot.recorder.audio", qos: .userInitiated)
+                        try scStream.addStreamOutput(handler, type: .audio, sampleHandlerQueue: audioQueue)
+                    }
+                    if #available(macOS 15.0, *), enableMic && currentFormat == .mp4 {
+                        let micQueue = DispatchQueue(label: "com.lumishot.recorder.mic", qos: .userInitiated)
+                        try scStream.addStreamOutput(handler, type: .microphone, sampleHandlerQueue: micQueue)
+                    }
+
+                    guard !self.pendingCancelStart else {
+                        _ = await handler.finish(discard: true)
+                        throw CancellationError()
+                    }
+                    do {
+                        try await scStream.startCapture()
+                    } catch {
+                        _ = await handler.finish(discard: true)
+                        throw error
+                    }
+                    return (scStream, handler)
                 }
-                handler.onGIFFrameLimitReached = { [weak controller = self] in
-                    Task { @MainActor in
-                        guard let controller, controller.isRecording else { return }
-                        FloatingHUDToast.show(L10n.tr("已达 GIF 最长录制上限，正在自动保存...", "GIF frame limit reached, saving automatically..."), icon: "hourglass", duration: 2.5)
-                        controller.stopRecording(discard: false)
+
+                let scStream: SCStream
+                let handler: RecordingStreamOutput
+                let wantsSystemAudio = config.capturesAudio
+                do {
+                    (scStream, handler) = try await makeAndStartStream(captureSystemAudio: wantsSystemAudio)
+                } catch {
+                    // On macOS 15+, if system audio capture fails while screen capture is permitted,
+                    // fall back cleanly to video-only recording instead of silently aborting.
+                    guard wantsSystemAudio, !self.pendingCancelStart, !(error is CancellationError) else {
+                        throw error
                     }
+                    NSLog("LumiShot recorder: startCapture with system audio failed (%@); retrying without system audio", String(describing: error))
+                    (scStream, handler) = try await makeAndStartStream(captureSystemAudio: false)
+                    systemMeter?.isHidden = true
+                    FloatingHUDToast.show(
+                        L10n.tr("系统内录暂不可用，已切换为不含系统声音录屏", "System audio unavailable; recording without system audio"),
+                        icon: "exclamationmark.triangle",
+                        duration: 3.0
+                    )
                 }
 
                 self.outputHandler = handler
-                let scStream = SCStream(filter: filter, configuration: config, delegate: handler)
-                let videoQueue = DispatchQueue(label: "com.lumishot.recorder.video", qos: .userInitiated)
-                try scStream.addStreamOutput(handler, type: .screen, sampleHandlerQueue: videoQueue)
-
-                if config.capturesAudio {
-                    let audioQueue = DispatchQueue(label: "com.lumishot.recorder.audio", qos: .userInitiated)
-                    try scStream.addStreamOutput(handler, type: .audio, sampleHandlerQueue: audioQueue)
-                }
-                if #available(macOS 15.0, *), enableMic && currentFormat == .mp4 {
-                    let micQueue = DispatchQueue(label: "com.lumishot.recorder.mic", qos: .userInitiated)
-                    try scStream.addStreamOutput(handler, type: .microphone, sampleHandlerQueue: micQueue)
-                }
-
-                guard !self.pendingCancelStart else { throw CancellationError() }
-                try await scStream.startCapture()
                 startedStream = scStream
                 guard !self.pendingCancelStart else { throw CancellationError() }
 
@@ -398,9 +454,13 @@ public final class ScreenRecorderController: NSObject {
                 self.pendingCancelStart = false
                 self.cleanupUI()
                 if !wasCanceled {
+                    NSLog("LumiShot startRecording failed: %@", String(describing: error))
                     let alert = NSAlert()
                     alert.messageText = L10n.tr("启动录屏失败", "Could not start recording")
                     alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    alert.window.level = .floating
+                    NSApp.activate(ignoringOtherApps: true)
                     alert.runModal()
                 }
             }
@@ -422,13 +482,16 @@ public final class ScreenRecorderController: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSVisualEffectView()
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
         bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.88).cgColor
         bg.layer?.cornerRadius = 23
+        bg.layer?.masksToBounds = true
         bg.layer?.borderWidth = 0.8
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
 
         let stack = NSStackView()
         stack.orientation = .horizontal
@@ -549,7 +612,7 @@ public final class ScreenRecorderController: NSObject {
 
     private func startDurationTimer() {
         durationTimer?.invalidate()
-        durationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRecording, !self.isPaused else { return }
                 if self.systemMeter != nil || self.micMeter != nil, let levels = self.outputHandler?.readLevels() {
@@ -567,6 +630,8 @@ public final class ScreenRecorderController: NSObject {
                 self.onRecordingTimeUpdated?(formatted)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        durationTimer = timer
     }
 
     public func togglePause() {
@@ -707,13 +772,16 @@ private final class RecordingCountdownPanel: NSPanel {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
         bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.88).cgColor
         bg.layer?.cornerRadius = size / 2
+        bg.layer?.masksToBounds = true
         bg.layer?.borderWidth = 2.0
-        bg.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.75).cgColor
+        bg.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.85).cgColor
 
         numberLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .bold)
         numberLabel.textColor = .white
@@ -751,7 +819,7 @@ private final class RecordingCountdownPanel: NSPanel {
             NSSound(named: NSSound.Name("Tink"))?.play()
         }
 
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        let countdownTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.remaining -= 1
@@ -765,6 +833,8 @@ private final class RecordingCountdownPanel: NSPanel {
                 }
             }
         }
+        RunLoop.main.add(countdownTimer, forMode: .common)
+        timer = countdownTimer
     }
 
     func cancel() {

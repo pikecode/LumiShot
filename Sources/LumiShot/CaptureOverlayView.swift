@@ -53,9 +53,11 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private var state: SelectionState = .idle
     private var selectionRect: CGRect = .zero
-    private weak var sizingButton: NSButton?
+    private weak var sizingButton: ToolbarIconButton?
     private var sizing: SelectionSizing = .free {
-        didSet { sizingButton?.contentTintColor = sizing == .free ? .white : .systemBlue }
+        didSet {
+            sizingButton?.isActive = (sizing != .free)
+        }
     }
     private var resizeHandles: [ResizeHandle] {
         guard mode != .imageEditor else { return [] }
@@ -102,9 +104,9 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     // Floating toolbar container
     private var toolbarContainer: NSVisualEffectView?
     private var subToolbarContainer: NSVisualEffectView?
-    private var toolButtons: [AnnotationTool: NSButton] = [:]
-    private var undoButton: NSButton?
-    private var redoButton: NSButton?
+    private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
+    private var undoButton: ToolbarIconButton?
+    private var redoButton: ToolbarIconButton?
     private var colorButtons: [NSButton] = []
     private var widthButtons: [NSButton] = []
     private var textBgToggleButton: NSButton?
@@ -1200,21 +1202,15 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func buildFloatingToolbars() {
-        // Main Toolbar
-        let mainBar = NSVisualEffectView()
-        mainBar.material = .hudWindow
-        mainBar.blendingMode = .withinWindow
-        mainBar.state = .active
-        mainBar.wantsLayer = true
-        mainBar.layer?.cornerRadius = 9
-        mainBar.layer?.borderWidth = 0.8
-        mainBar.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        // Main Toolbar — always Dark HUD appearance + subtle shadow so crisp icons pop on BOTH Light & Dark screens
+        let mainBar = makeDarkGlassBar(cornerRadius: 12)
         mainBar.isHidden = true
 
         let stack = NSStackView()
         stack.orientation = .horizontal
+        stack.alignment = .centerY
         stack.spacing = 2
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
         stack.translatesAutoresizingMaskIntoConstraints = false
         mainBar.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -1261,23 +1257,23 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         stack.addArrangedSubview(makeSeparator())
 
         if mode != .imageEditor {
-            stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: L10n.tr("一键截图美化", "Beautify"), tint: NSColor.systemYellow) { [weak self] in
+            stack.addArrangedSubview(makeToolbarButton(symbol: "sparkles", tooltip: L10n.tr("一键截图美化", "Beautify"), tint: NSColor(srgbRed: 1.0, green: 0.84, blue: 0.28, alpha: 1)) { [weak self] in
                 self?.performBeautifyAction()
             })
-            stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: L10n.tr("OCR 文字识别", "OCR Text"), tint: nil) { [weak self] in
+            stack.addArrangedSubview(makeToolbarButton(symbol: "text.viewfinder", tooltip: L10n.tr("OCR 文字识别", "OCR Text"), tint: NSColor(srgbRed: 0.56, green: 0.84, blue: 1.0, alpha: 1)) { [weak self] in
                 self?.performOCRAction()
             })
             stack.addArrangedSubview(makeToolbarButton(symbol: "qrcode.viewfinder", tooltip: L10n.tr("识别二维码", "Scan QR Code"), tint: nil) { [weak self] in
                 self?.performQRAction()
             })
-            stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: L10n.tr("以此选区滚动长截图", "Scrolling Capture"), tint: NSColor.systemGreen) { [weak self] in
+            stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.up.and.down.text.horizontal", tooltip: L10n.tr("以此选区滚动长截图", "Scrolling Capture"), tint: NSColor(srgbRed: 0.30, green: 0.88, blue: 0.52, alpha: 1)) { [weak self] in
                 self?.performScrollingAction()
             })
-            stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle", tooltip: L10n.tr("以此选区录屏", "Record Region"), tint: NSColor.systemRed) { [weak self] in
+            stack.addArrangedSubview(makeToolbarButton(symbol: "record.circle.fill", tooltip: L10n.tr("以此选区录屏", "Record Region"), tint: NSColor(srgbRed: 1.0, green: 0.34, blue: 0.34, alpha: 1)) { [weak self] in
                 self?.performRecordAction()
             })
         }
-        stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: L10n.tr("桌面置顶贴图", "Pin to Screen"), tint: NSColor.systemOrange) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "pin.fill", tooltip: L10n.tr("桌面置顶贴图", "Pin to Screen"), tint: NSColor(srgbRed: 1.0, green: 0.66, blue: 0.22, alpha: 1)) { [weak self] in
             self?.performPinAction()
         })
 
@@ -1291,10 +1287,10 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 self?.performSaveAction()
             }
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "xmark", tooltip: L10n.tr("取消 (ESC)", "Cancel (ESC)"), tint: NSColor.systemRed) { [weak self] in
+        stack.addArrangedSubview(makeToolbarButton(symbol: "xmark", tooltip: L10n.tr("取消 (ESC)", "Cancel (ESC)"), tint: NSColor(srgbRed: 1.0, green: 0.42, blue: 0.42, alpha: 1), symbolWeight: .semibold) { [weak self] in
             self?.onComplete(.cancelled)
         })
-        stack.addArrangedSubview(makeToolbarButton(symbol: "checkmark.circle.fill", tooltip: L10n.tr("复制到剪贴板 (Enter)", "Copy to Clipboard (Enter)"), tint: NSColor.systemGreen) { [weak self] in
+        stack.addArrangedSubview(makePrimaryDoneButton(tooltip: L10n.tr("复制到剪贴板 (Enter)", "Copy to Clipboard (Enter)")) { [weak self] in
             self?.performCopyAction()
         })
 
@@ -1302,20 +1298,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         toolbarContainer = mainBar
 
         // Sub-Toolbar (Colors + Line Widths)
-        let subBar = NSVisualEffectView()
-        subBar.material = .hudWindow
-        subBar.blendingMode = .withinWindow
-        subBar.state = .active
-        subBar.wantsLayer = true
-        subBar.layer?.cornerRadius = 8
-        subBar.layer?.borderWidth = 0.8
-        subBar.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        let subBar = makeDarkGlassBar(cornerRadius: 10)
         subBar.isHidden = true
 
         let subStack = NSStackView()
         subStack.orientation = .horizontal
-        subStack.spacing = 6
-        subStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        subStack.alignment = .centerY
+        subStack.spacing = 7
+        subStack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 11)
         subStack.translatesAutoresizingMaskIntoConstraints = false
         subBar.addSubview(subStack)
         NSLayoutConstraint.activate([
@@ -1326,18 +1316,18 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         ])
 
         // Line widths
-        let widths: [(CGFloat, CGFloat, String)] = [(2.0, 6, L10n.tr("细", "Thin")), (3.5, 9, L10n.tr("中", "Medium")), (6.0, 13, L10n.tr("粗", "Thick"))]
+        let widths: [(CGFloat, CGFloat, String)] = [(2.0, 6, L10n.tr("细", "Thin")), (3.5, 10, L10n.tr("中", "Medium")), (6.0, 14, L10n.tr("粗", "Thick"))]
         for (lw, dotSize, tip) in widths {
-            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 26, height: 26))
             btn.isBordered = false
             btn.title = ""
             btn.toolTip = L10n.tr("粗细：\(tip)", "Width: \(tip)")
             btn.wantsLayer = true
-            btn.layer?.cornerRadius = 11
+            btn.layer?.cornerRadius = 13
             btn.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(equalToConstant: 22),
-                btn.heightAnchor.constraint(equalToConstant: 22)
+                btn.widthAnchor.constraint(equalToConstant: 26),
+                btn.heightAnchor.constraint(equalToConstant: 26)
             ])
             let dot = NSView()
             dot.wantsLayer = true
@@ -1378,18 +1368,18 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // Color swatches
         for (idx, color) in RGBAColor.palette.enumerated() {
-            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+            let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 21, height: 21))
             btn.isBordered = false
             btn.title = ""
             btn.wantsLayer = true
             btn.layer?.backgroundColor = color.cgColor
-            btn.layer?.cornerRadius = 9
+            btn.layer?.cornerRadius = 10.5
             btn.layer?.borderWidth = 1.5
-            btn.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+            btn.layer?.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
             btn.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(equalToConstant: 18),
-                btn.heightAnchor.constraint(equalToConstant: 18)
+                btn.widthAnchor.constraint(equalToConstant: 21),
+                btn.heightAnchor.constraint(equalToConstant: 21)
             ])
             btn.tag = idx
             btn.onClick = { [weak self] in
@@ -1413,14 +1403,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let bgToggle = ActionButton()
         bgToggle.isBordered = false
         bgToggle.title = L10n.tr("底色标签", "Badge BG")
-        bgToggle.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        bgToggle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         bgToggle.contentTintColor = .white
         bgToggle.wantsLayer = true
-        bgToggle.layer?.cornerRadius = 5
+        bgToggle.layer?.cornerRadius = 6
         bgToggle.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            bgToggle.heightAnchor.constraint(equalToConstant: 22),
-            bgToggle.widthAnchor.constraint(greaterThanOrEqualToConstant: 56)
+            bgToggle.heightAnchor.constraint(equalToConstant: 25),
+            bgToggle.widthAnchor.constraint(greaterThanOrEqualToConstant: 64)
         ])
         bgToggle.onClick = { [weak self] in
             guard let self else { return }
@@ -1443,14 +1433,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         rectMaskBtn.isBordered = false
         rectMaskBtn.title = L10n.tr("矩形打码", "Rect Mask")
         rectMaskBtn.toolTip = L10n.tr("开启后拖拉规整矩形隐私框（也可按住 Shift 拖拽）", "Drag a rectangular privacy mask (or hold Shift)")
-        rectMaskBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        rectMaskBtn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         rectMaskBtn.contentTintColor = .white
         rectMaskBtn.wantsLayer = true
-        rectMaskBtn.layer?.cornerRadius = 5
+        rectMaskBtn.layer?.cornerRadius = 6
         rectMaskBtn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            rectMaskBtn.heightAnchor.constraint(equalToConstant: 22),
-            rectMaskBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56)
+            rectMaskBtn.heightAnchor.constraint(equalToConstant: 25),
+            rectMaskBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 64)
         ])
         rectMaskBtn.onClick = { [weak self] in
             guard let self else { return }
@@ -1465,15 +1455,15 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let delBtn = ActionButton()
         delBtn.isBordered = false
         delBtn.title = L10n.tr("删除", "Delete")
-        delBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        delBtn.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         delBtn.contentTintColor = .white
         delBtn.wantsLayer = true
-        delBtn.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.85).cgColor
-        delBtn.layer?.cornerRadius = 5
+        delBtn.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.88).cgColor
+        delBtn.layer?.cornerRadius = 6
         delBtn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            delBtn.heightAnchor.constraint(equalToConstant: 22),
-            delBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 42)
+            delBtn.heightAnchor.constraint(equalToConstant: 25),
+            delBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 46)
         ])
         delBtn.onClick = { [weak self] in
             self?.deleteSelectedAnnotation()
@@ -1487,45 +1477,79 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         refreshHistoryButtons()
     }
 
-    private func refreshHistoryButtons() {
-        undoButton?.isEnabled = history.canUndo
-        undoButton?.alphaValue = history.canUndo ? 1.0 : 0.35
-        redoButton?.isEnabled = history.canRedo
-        redoButton?.alphaValue = history.canRedo ? 1.0 : 0.35
+    private func makeDarkGlassBar(cornerRadius: CGFloat) -> NSVisualEffectView {
+        let bar = NSVisualEffectView()
+        // Force dark HUD appearance so icons remain crisp & high-contrast even over bright Light Mode screens
+        bar.appearance = NSAppearance(named: .darkAqua)
+        bar.material = .hudWindow
+        bar.blendingMode = .withinWindow
+        bar.state = .active
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.88).cgColor
+        bar.layer?.cornerRadius = cornerRadius
+        bar.layer?.masksToBounds = true
+        bar.layer?.borderWidth = 0.8
+        bar.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        return bar
     }
 
-    private func makeToolbarButton(symbol: String, tooltip: String, tint: NSColor?, action: @escaping () -> Void) -> NSButton {
-        let btn = ActionButton(frame: NSRect(x: 0, y: 0, width: 30, height: 28))
-        btn.isBordered = false
-        btn.bezelStyle = .regularSquare
-        btn.title = ""
-        btn.toolTip = tooltip
-        btn.wantsLayer = true
-        btn.layer?.cornerRadius = 6
-        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
-            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-            btn.image = img.withSymbolConfiguration(config)
-        }
-        btn.contentTintColor = tint ?? NSColor.white
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 30),
-            btn.heightAnchor.constraint(equalToConstant: 28)
-        ])
+    private func refreshHistoryButtons() {
+        undoButton?.isEnabled = history.canUndo
+        undoButton?.alphaValue = history.canUndo ? 1.0 : 0.34
+        redoButton?.isEnabled = history.canRedo
+        redoButton?.alphaValue = history.canRedo ? 1.0 : 0.34
+    }
+
+    private func makeToolbarButton(
+        symbol: String,
+        tooltip: String,
+        tint: NSColor?,
+        symbolWeight: NSFont.Weight = .medium,
+        action: @escaping () -> Void
+    ) -> ToolbarIconButton {
+        let btn = ToolbarIconButton(
+            symbol: symbol,
+            tooltip: tooltip,
+            tint: tint ?? NSColor.white.withAlphaComponent(0.95),
+            pointSize: 17.5,
+            weight: symbolWeight,
+            size: NSSize(width: 34, height: 34)
+        )
+        btn.onClick = action
+        return btn
+    }
+
+    private func makePrimaryDoneButton(tooltip: String, action: @escaping () -> Void) -> ToolbarIconButton {
+        let btn = ToolbarIconButton(
+            symbol: "checkmark",
+            tooltip: tooltip,
+            tint: .white,
+            pointSize: 16.5,
+            weight: .bold,
+            size: NSSize(width: 40, height: 32),
+            filledBackground: NSColor.systemGreen
+        )
         btn.onClick = action
         return btn
     }
 
     private func makeSeparator() -> NSView {
+        let wrap = NSView()
+        wrap.translatesAutoresizingMaskIntoConstraints = false
         let sep = NSView()
         sep.wantsLayer = true
         sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
         sep.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(sep)
         NSLayoutConstraint.activate([
+            wrap.widthAnchor.constraint(equalToConstant: 9),
+            wrap.heightAnchor.constraint(equalToConstant: 22),
+            sep.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+            sep.centerYAnchor.constraint(equalTo: wrap.centerYAnchor),
             sep.widthAnchor.constraint(equalToConstant: 1),
-            sep.heightAnchor.constraint(equalToConstant: 18)
+            sep.heightAnchor.constraint(equalToConstant: 20)
         ])
-        return sep
+        return wrap
     }
 
     private func selectTool(_ tool: AnnotationTool) {
@@ -1535,11 +1559,7 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             selectedAnnotationID = nil
         }
         for (t, btn) in toolButtons {
-            if t == tool {
-                btn.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
-            } else {
-                btn.layer?.backgroundColor = NSColor.clear.cgColor
-            }
+            btn.isActive = (t == tool)
         }
         refreshSubToolbarHighlights()
         positionAndShowToolbars()
@@ -1905,8 +1925,88 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 }
 
+/// Tactile hover-aware icon button used inside the floating screenshot & annotation toolbar.
+final class ToolbarIconButton: ActionButton {
+    var isActive = false {
+        didSet { updateAppearance() }
+    }
+    private let filledBackground: NSColor?
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    init(
+        symbol: String,
+        tooltip: String,
+        tint: NSColor,
+        pointSize: CGFloat,
+        weight: NSFont.Weight,
+        size: NSSize,
+        filledBackground: NSColor? = nil
+    ) {
+        self.filledBackground = filledBackground
+        super.init(frame: NSRect(origin: .zero, size: size))
+        isBordered = false
+        bezelStyle = .regularSquare
+        title = ""
+        toolTip = tooltip
+        setAccessibilityLabel(tooltip)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+            image = img.withSymbolConfiguration(cfg) ?? img
+        }
+        contentTintColor = tint
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: size.width),
+            heightAnchor.constraint(equalToConstant: size.height)
+        ])
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = trackingArea { removeTrackingArea(t) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        if let fill = filledBackground {
+            layer?.backgroundColor = (isHovered ? fill.blended(withFraction: 0.14, of: .white) ?? fill : fill).cgColor
+        } else if isActive {
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.88).cgColor
+        } else if isHovered && isEnabled {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+}
+
 /// Simple closure-backed NSButton subclass for concise toolbar wiring.
-final class ActionButton: NSButton {
+class ActionButton: NSButton {
     var onClick: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
