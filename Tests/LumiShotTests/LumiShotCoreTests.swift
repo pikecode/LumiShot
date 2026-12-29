@@ -577,6 +577,28 @@ do {
     expect(out != nil && out!.width == 64 && out!.height == 56, "BeautifyRenderer clamps large cornerRadius on tiny images cleanly")
 }
 
+// 11. ImageStitcher zero-copy takeStitchedImage releases internal state immediately
+do {
+    let s = ImageStitcher()
+    let f1 = makeSyntheticImage(width: 120, height: 200, yOffset: 0)
+    let f2 = makeSyntheticImage(width: 120, height: 200, yOffset: 80)
+    s.appendFrame(f1)
+    s.appendFrame(f2)
+    let taken = s.takeStitchedImage()
+    expect(taken != nil && taken!.width == 120 && taken!.height == 280, "takeStitchedImage returns exact stitched dimensions (120x280)")
+    expect(s.currentSize == .zero && s.acceptedFrameCount == 0, "takeStitchedImage immediately resets internal stitcher buffers")
+}
+
+// 12. KeyCombo native NSMenuItem keyEquivalent mapping
+do {
+    let optA = ShortcutAction.capture.defaultCombo
+    expect(optA.menuKeyEquivalent == "a" && optA.menuModifierMask == [.option], "Option+A maps to lowercase 'a' + .option for native right-aligned menu shortcut")
+    let optShiftA = ShortcutAction.repeatCapture.defaultCombo
+    expect(optShiftA.menuKeyEquivalent == "a" && optShiftA.menuModifierMask == [.option, .shift], "Option+Shift+A maps to 'a' + [.option, .shift]")
+    let cmdSpace = KeyCombo(keyCode: 0x31, carbonModifiers: CarbonModifierMask.command)
+    expect(cmdSpace.menuKeyEquivalent == " " && cmdSpace.menuModifierMask == [.command], "Cmd+Space maps to space + .command")
+}
+
 print("\nSummary: \(passedCount) passed, \(failedCount) failed.")
 exit(failedCount == 0 ? 0 : 1)
 }

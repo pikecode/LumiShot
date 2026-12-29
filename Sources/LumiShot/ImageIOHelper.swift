@@ -1,5 +1,8 @@
 import Foundation
 import AppKit
+import CoreImage
+import ImageIO
+import QuartzCore
 import UniformTypeIdentifiers
 import LumiShotCore
 
@@ -43,17 +46,15 @@ public enum ImageIOHelper {
     public static func readImageFromPasteboard() -> (CGImage, NSSize)? {
         let pb = NSPasteboard.general
 
-        // 1. If user copied an image file in Finder, load the actual file rather than its Finder icon
+        // 1. If user copied an image file in Finder, decode the actual file losslessly via ImageIO
+        //    (avoiding Finder icon thumbnails and 1x-display downsampling from NSImage.cgImage)
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
             for url in urls {
                 if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
-                   let fileImg = NSImage(contentsOf: url) {
-                    var rect = CGRect(origin: .zero, size: fileImg.size)
-                    if let cgImage = fileImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-                        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-                        let logical = NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
-                        return (cgImage, logical)
-                    }
+                   let cgImage = loadOriginalCGImage(from: url) {
+                    let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+                    let logical = NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
+                    return (cgImage, logical)
                 }
             }
         }
@@ -67,6 +68,21 @@ public enum ImageIOHelper {
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
         let logical = nsImage.size.width > 0 ? nsImage.size : NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
         return (cgImage, logical)
+    }
+
+    /// Loads full-resolution pixels from an image file URL via ImageIO, applying EXIF orientation if present.
+    public static func loadOriginalCGImage(from url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientationRaw = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        if orientationRaw != 1,
+           let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+            let ctx = CIContext(options: [.useSoftwareRenderer: false])
+            if let oriented = ctx.createCGImage(ci, from: ci.extent) {
+                return oriented
+            }
+        }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
     public static func encodeImage(cgImage: CGImage, format: ImageSaveFormat, jpegQuality: CGFloat = 0.92) -> Data? {
@@ -166,7 +182,7 @@ public final class FloatingHUDToast {
 
         if let sym = NSImage(systemSymbolName: icon, accessibilityDescription: nil) {
             let iv = NSImageView(image: sym.withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) ?? sym)
-            iv.contentTintColor = .systemGreen
+            iv.contentTintColor = iconTint(for: icon)
             stack.addArrangedSubview(iv)
         }
 
@@ -185,27 +201,42 @@ public final class FloatingHUDToast {
 
         bg.layoutSubtreeIfNeeded()
         let fit = bg.fittingSize
+        bg.layer?.cornerRadius = fit.height / 2
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let screenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let origin = NSPoint(
-            x: screenFrame.midX - fit.width / 2,
-            y: screenFrame.minY + 64
+        let finalFrame = NSRect(
+            x: (screenFrame.midX - fit.width / 2).rounded(),
+            y: (screenFrame.minY + 64).rounded(),
+            width: fit.width,
+            height: fit.height
         )
-        panel.setFrame(NSRect(origin: origin, size: fit), display: true)
         panel.contentView = bg
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            panel.animator().alphaValue = 1
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            panel.setFrame(finalFrame, display: true)
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+        } else {
+            var startFrame = finalFrame
+            startFrame.origin.y -= 6
+            panel.setFrame(startFrame, display: true)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(finalFrame, display: true)
+            }
         }
 
         currentWindow = panel
         dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { _ in
             Task { @MainActor in
                 NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.25
+                    ctx.duration = reduceMotion ? 0.01 : 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     panel.animator().alphaValue = 0
                 }, completionHandler: {
                     Task { @MainActor in
@@ -217,5 +248,18 @@ public final class FloatingHUDToast {
                 })
             }
         }
+    }
+
+    private static func iconTint(for symbol: String) -> NSColor {
+        if symbol.contains("xmark") {
+            return .systemRed
+        }
+        if symbol.contains("triangle") || symbol.contains("exclamation") || symbol.contains("hourglass") {
+            return .systemOrange
+        }
+        if symbol.contains("checkmark") {
+            return .systemGreen
+        }
+        return .systemCyan
     }
 }

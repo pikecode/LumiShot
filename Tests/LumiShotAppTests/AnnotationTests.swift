@@ -146,4 +146,114 @@ final class AnnotationTests: XCTestCase {
         XCTAssertEqual(closedCount, 3)
     }
 
+    @MainActor
+    func testBeautifyWindowShortcutsViaPerformKeyEquivalentAndEsc() throws {
+        let screen = try display()
+        let img = try image(width: 240, height: 160)
+
+        let c1 = BeautifyWindowController(cgImage: img, screen: screen)
+        let w1 = try XCTUnwrap(c1.window)
+        w1.orderFront(nil)
+        XCTAssertTrue(w1.isVisible)
+        let cmdW = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w",
+            isARepeat: false, keyCode: 13))
+        XCTAssertTrue(w1.performKeyEquivalent(with: cmdW))
+        XCTAssertFalse(w1.isVisible)
+
+        let c2 = BeautifyWindowController(cgImage: img, screen: screen)
+        let w2 = try XCTUnwrap(c2.window)
+        w2.orderFront(nil)
+        XCTAssertTrue(w2.isVisible)
+        w2.cancelOperation(nil)
+        XCTAssertFalse(w2.isVisible)
+    }
+
+    @MainActor
+    func testOverlayPerformKeyEquivalentHandlesUndoRedoAndCopy() throws {
+        let screen = try display()
+        let source = try image(width: 300, height: 200)
+        let original = try XCTUnwrap(source.dataProvider?.data) as Data
+        let snapshot = DisplaySnapshot(screen: screen, displayID: ScreenCoordinateConverter.displayID(for: screen),
+                                       cgImage: source, backingScaleFactor: 2)
+        var result: CaptureOverlayResult?
+        let frame = CGRect(x: 0, y: 0, width: 150, height: 100)
+        let editor = CaptureOverlayView(frame: frame, snapshot: snapshot, windows: [], mode: .imageEditor) { result = $0 }
+        let host = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        host.isReleasedWhenClosed = false
+        defer { host.close() }
+        host.contentView = editor
+
+        // Place a counter annotation
+        let nKey = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "n", charactersIgnoringModifiers: "n",
+            isARepeat: false, keyCode: 45))
+        editor.keyDown(with: nKey)
+        editor.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 50, y: 50),
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
+
+        let cmdC = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "c", charactersIgnoringModifiers: "c",
+            isARepeat: false, keyCode: 8))
+        let cmdZ = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "z", charactersIgnoringModifiers: "z",
+            isARepeat: false, keyCode: 6))
+        let cmdShiftZ = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "Z", charactersIgnoringModifiers: "z",
+            isARepeat: false, keyCode: 6))
+
+        XCTAssertTrue(editor.performKeyEquivalent(with: cmdC))
+        guard case .copied(let editedImg, _) = result else { return XCTFail("Cmd+C should copy via performKeyEquivalent") }
+        let editedData = try XCTUnwrap(editedImg.dataProvider?.data) as Data
+        XCTAssertNotEqual(editedData, original)
+
+        // Undo via performKeyEquivalent
+        result = nil
+        XCTAssertTrue(editor.performKeyEquivalent(with: cmdZ))
+        XCTAssertTrue(editor.performKeyEquivalent(with: cmdC))
+        guard case .copied(let undoneImg, _) = result else { return XCTFail("Expected copy after undo") }
+        XCTAssertEqual(try XCTUnwrap(undoneImg.dataProvider?.data) as Data, original)
+
+        // Redo via performKeyEquivalent
+        result = nil
+        XCTAssertTrue(editor.performKeyEquivalent(with: cmdShiftZ))
+        XCTAssertTrue(editor.performKeyEquivalent(with: cmdC))
+        guard case .copied(let redoneImg, _) = result else { return XCTFail("Expected copy after redo") }
+        XCTAssertEqual(try XCTUnwrap(redoneImg.dataProvider?.data) as Data, editedData)
+    }
+
+    @MainActor
+    func testSettingsWindowSidebarNavigationAndKeyboardShortcuts() throws {
+        _ = try display()
+        let controller = SettingsWindowController.shared
+        let win = try XCTUnwrap(controller.window)
+        defer { win.orderOut(nil) }
+
+        controller.selectPane(.general, animated: false)
+        XCTAssertEqual(controller.selectedPane, .general)
+
+        // Cmd+2 switches to Shortcuts pane
+        let cmd2 = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "2", charactersIgnoringModifiers: "2",
+            isARepeat: false, keyCode: 19))
+        XCTAssertTrue(win.performKeyEquivalent(with: cmd2))
+        XCTAssertEqual(controller.selectedPane, .shortcuts)
+
+        // Cmd+3 switches to Recording pane
+        let cmd3 = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "3", charactersIgnoringModifiers: "3",
+            isARepeat: false, keyCode: 20))
+        XCTAssertTrue(win.performKeyEquivalent(with: cmd3))
+        XCTAssertEqual(controller.selectedPane, .recording)
+
+        // Cmd+4 switches to Privacy & About pane
+        let cmd4 = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "4", charactersIgnoringModifiers: "4",
+            isARepeat: false, keyCode: 21))
+        XCTAssertTrue(win.performKeyEquivalent(with: cmd4))
+        XCTAssertEqual(controller.selectedPane, .permissions)
+        win.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(win.frame.width, 720)
+    }
+
 }

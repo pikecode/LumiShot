@@ -35,6 +35,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         // Keep LumiShot as a clean menu-bar accessory app
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
 
         setupStatusBar()
         setupHotkeys()
@@ -81,6 +82,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return .terminateLater
     }
 
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: L10n.tr("退出 LumiShot", "Quit LumiShot"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        // Edit Menu (enables native ⌘C/V/X/A/Z/⇧⌘Z in NSTextField & NSTextView across all windows)
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: L10n.tr("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: L10n.tr("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: L10n.tr("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L10n.tr("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L10n.tr("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L10n.tr("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        // Window Menu (enables native ⌘W close & ⌘M minimize on titled windows)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: L10n.tr("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: L10n.tr("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarIcon()
@@ -108,120 +145,205 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func menuIcon(_ symbolName: String, tint: NSColor? = nil) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg) else {
+            return nil
+        }
+        if let tint {
+            let colored = base.withSymbolConfiguration(.init(paletteColors: [tint])) ?? base
+            colored.isTemplate = false
+            return colored
+        }
+        base.isTemplate = true
+        return base
+    }
+
+    private func makeMenuItem(
+        title: String,
+        symbol: String? = nil,
+        tint: NSColor? = nil,
+        action: Selector? = nil,
+        shortcut: ShortcutAction? = nil,
+        keyEquivalent: String = "",
+        modifiers: NSEvent.ModifierFlags? = nil
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        if action != nil { item.target = self }
+        if let symbol { item.image = menuIcon(symbol, tint: tint) }
+        if let shortcut, let combo = AppSettingsStore.shared.combo(for: shortcut), !combo.menuKeyEquivalent.isEmpty {
+            item.keyEquivalent = combo.menuKeyEquivalent
+            item.keyEquivalentModifierMask = combo.menuModifierMask
+        } else if let modifiers {
+            item.keyEquivalentModifierMask = modifiers
+        }
+        return item
+    }
+
+    private func roundedMenuThumbnail(for entry: CaptureHistoryEntry) -> NSImage? {
+        guard let raw = CaptureHistoryManager.shared.loadThumbnail(for: entry, maxSide: 36) else { return nil }
+        let targetSize = NSSize(width: 28, height: 20)
+        let rendered = NSImage(size: targetSize, flipped: false) { rect in
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            NSColor.black.withAlphaComponent(0.08).setFill()
+            rect.fill()
+            // Aspect-fill crop so every thumbnail aligns identically in the menu column
+            let imgSize = raw.size
+            let scale = max(rect.width / max(1, imgSize.width), rect.height / max(1, imgSize.height))
+            let drawW = imgSize.width * scale
+            let drawH = imgSize.height * scale
+            let drawRect = NSRect(
+                x: (rect.width - drawW) / 2,
+                y: (rect.height - drawH) / 2,
+                width: drawW,
+                height: drawH
+            )
+            raw.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+
+            NSColor.labelColor.withAlphaComponent(0.16).setStroke()
+            path.lineWidth = 0.8
+            path.stroke()
+            return true
+        }
+        rendered.isTemplate = false
+        return rendered
+    }
+
     private func rebuildMenu() {
         let menu = statusMenu
         menu.removeAllItems()
-        let store = AppSettingsStore.shared
+        menu.minimumWidth = 236
 
         if isRecording {
-            let stopItem = NSMenuItem(title: L10n.tr("停止录屏并保存", "Stop Recording & Save"), action: #selector(stopRecordingAction), keyEquivalent: "")
-            stopItem.target = self
-            stopItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
-            menu.addItem(stopItem)
-
-            let pauseItem = NSMenuItem(title: L10n.tr("暂停 / 继续录屏", "Pause / Resume Recording"), action: #selector(togglePauseRecordingAction), keyEquivalent: "")
-            pauseItem.target = self
-            menu.addItem(pauseItem)
-
+            menu.addItem(.sectionHeader(title: L10n.tr("正在录屏 · \(recordingTimeText)", "Recording · \(recordingTimeText)")))
+            menu.addItem(makeMenuItem(
+                title: L10n.tr("停止录屏并保存", "Stop Recording & Save"),
+                symbol: "stop.circle.fill",
+                tint: .systemRed,
+                action: #selector(stopRecordingAction),
+                shortcut: .recordScreen
+            ))
+            menu.addItem(makeMenuItem(
+                title: L10n.tr("暂停 / 继续录屏", "Pause / Resume Recording"),
+                symbol: "pause.circle",
+                action: #selector(togglePauseRecordingAction)
+            ))
             menu.addItem(.separator())
         }
 
-        func label(_ title: String, for action: ShortcutAction) -> String {
-            if let combo = store.combo(for: action) {
-                return "\(title)    \(combo.displayString)"
-            }
-            return title
-        }
+        // Section 1: Capture
+        menu.addItem(.sectionHeader(title: L10n.tr("捕获", "Capture")))
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("区域 / 窗口截图", "Region / Window Capture"),
+            symbol: "crop",
+            action: #selector(startScreenshot),
+            shortcut: .capture
+        ))
+        menu.addItem(makeMenuItem(
+            title: ShortcutAction.repeatCapture.title,
+            symbol: "arrow.counterclockwise",
+            action: #selector(repeatCapture),
+            shortcut: .repeatCapture
+        ))
 
-        // Core Capture Actions
-        let capItem = NSMenuItem(title: label(L10n.tr("区域 / 窗口截图", "Region / Window Capture"), for: .capture), action: #selector(startScreenshot), keyEquivalent: "")
-        capItem.target = self
-        capItem.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
-        menu.addItem(capItem)
-
-        let repeatItem = NSMenuItem(title: label(ShortcutAction.repeatCapture.title, for: .repeatCapture), action: #selector(repeatCapture), keyEquivalent: "")
-        repeatItem.target = self
-        repeatItem.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)
-        menu.addItem(repeatItem)
-
-        let delayMenuItem = NSMenuItem(title: L10n.tr("延时截图", "Delayed Capture"), action: nil, keyEquivalent: "")
-        delayMenuItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        let delayMenuItem = makeMenuItem(title: L10n.tr("延时截图", "Delayed Capture"), symbol: "timer")
         let delaySub = NSMenu()
-        let delay3 = NSMenuItem(title: L10n.tr("3 秒后截图", "Capture in 3 Seconds"), action: #selector(startDelayedScreenshot3s), keyEquivalent: "")
-        delay3.target = self
-        delaySub.addItem(delay3)
-        let delay5 = NSMenuItem(title: L10n.tr("5 秒后截图", "Capture in 5 Seconds"), action: #selector(startDelayedScreenshot5s), keyEquivalent: "")
-        delay5.target = self
-        delaySub.addItem(delay5)
+        delaySub.addItem(makeMenuItem(title: L10n.tr("3 秒后截图", "Capture in 3 Seconds"), symbol: "3.circle", action: #selector(startDelayedScreenshot3s)))
+        delaySub.addItem(makeMenuItem(title: L10n.tr("5 秒后截图", "Capture in 5 Seconds"), symbol: "5.circle", action: #selector(startDelayedScreenshot5s)))
         delayMenuItem.submenu = delaySub
         menu.addItem(delayMenuItem)
 
-        let scrollItem = NSMenuItem(title: label(L10n.tr("滚动长截图", "Scrolling Capture"), for: .scrollingCapture), action: #selector(startScrollingCapture), keyEquivalent: "")
-        scrollItem.target = self
-        scrollItem.image = NSImage(systemSymbolName: "arrow.up.and.down.text.horizontal", accessibilityDescription: nil)
-        menu.addItem(scrollItem)
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("滚动长截图", "Scrolling Capture"),
+            symbol: "arrow.up.and.down.text.horizontal",
+            action: #selector(startScrollingCapture),
+            shortcut: .scrollingCapture
+        ))
 
-        let recMenuItem = NSMenuItem(title: L10n.tr("屏幕录制", "Screen Recording"), action: nil, keyEquivalent: "")
-        recMenuItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
+        let recMenuItem = makeMenuItem(title: L10n.tr("屏幕录制", "Screen Recording"), symbol: "record.circle")
         let recSub = NSMenu()
-        let recRegion = NSMenuItem(title: label(L10n.tr("区域录屏", "Record Region"), for: .recordScreen), action: #selector(startRegionRecording), keyEquivalent: "")
-        recRegion.target = self
-        recSub.addItem(recRegion)
-        let recWindow = NSMenuItem(title: L10n.tr("窗口录屏…", "Record Window…"), action: #selector(startWindowRecording), keyEquivalent: "")
-        recWindow.target = self
-        recSub.addItem(recWindow)
-        let recFull = NSMenuItem(title: L10n.tr("全屏录屏", "Record Fullscreen"), action: #selector(startFullscreenRecording), keyEquivalent: "")
-        recFull.target = self
-        recSub.addItem(recFull)
+        recSub.addItem(makeMenuItem(
+            title: L10n.tr("区域录屏", "Record Region"),
+            symbol: "rectangle.dashed",
+            action: #selector(startRegionRecording),
+            shortcut: .recordScreen
+        ))
+        recSub.addItem(makeMenuItem(
+            title: L10n.tr("窗口录屏…", "Record Window…"),
+            symbol: "macwindow",
+            action: #selector(startWindowRecording)
+        ))
+        recSub.addItem(makeMenuItem(
+            title: L10n.tr("全屏录屏", "Record Fullscreen"),
+            symbol: "display",
+            action: #selector(startFullscreenRecording)
+        ))
         recMenuItem.submenu = recSub
         menu.addItem(recMenuItem)
 
         menu.addItem(.separator())
 
-        // Quick Tools
-        let ocrItem = NSMenuItem(title: label(L10n.tr("OCR 文字识别", "Quick OCR"), for: .quickOCR), action: #selector(startQuickOCR), keyEquivalent: "")
-        ocrItem.target = self
-        ocrItem.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
-        menu.addItem(ocrItem)
-
-        let pinClipItem = NSMenuItem(title: label(L10n.tr("剪贴板贴图", "Pin from Clipboard"), for: .pinClipboard), action: #selector(pinFromClipboard), keyEquivalent: "")
-        pinClipItem.target = self
-        pinClipItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
-        menu.addItem(pinClipItem)
-
-        let beautifyClipItem = NSMenuItem(title: L10n.tr("剪贴板美化...", "Beautify Clipboard..."), action: #selector(beautifyFromClipboard), keyEquivalent: "")
-        beautifyClipItem.target = self
-        beautifyClipItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
-        menu.addItem(beautifyClipItem)
+        // Section 2: Quick Tools
+        menu.addItem(.sectionHeader(title: L10n.tr("快捷工具", "Tools")))
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("OCR 文字识别", "Quick OCR"),
+            symbol: "text.viewfinder",
+            action: #selector(startQuickOCR),
+            shortcut: .quickOCR
+        ))
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("剪贴板贴图", "Pin from Clipboard"),
+            symbol: "pin",
+            action: #selector(pinFromClipboard),
+            shortcut: .pinClipboard
+        ))
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("剪贴板美化…", "Beautify Clipboard…"),
+            symbol: "sparkles",
+            action: #selector(beautifyFromClipboard)
+        ))
 
         let activePins = PinWindowManager.shared.activeCount
         if activePins > 0 {
-            let closePinsItem = NSMenuItem(title: L10n.tr("关闭所有贴图 (\(activePins))", "Close All Pins (\(activePins))"), action: #selector(closeAllPins), keyEquivalent: "")
-            closePinsItem.target = self
-            menu.addItem(closePinsItem)
+            menu.addItem(makeMenuItem(
+                title: L10n.tr("关闭所有贴图 (\(activePins))", "Close All Pins (\(activePins))"),
+                symbol: "pin.slash",
+                action: #selector(closeAllPins)
+            ))
         }
 
         // Recent Captures History Submenu
         let historyEntries = CaptureHistoryManager.shared.entries
-        let historyMenuItem = NSMenuItem(title: L10n.tr("最近截图 (\(historyEntries.count))", "Recent Captures (\(historyEntries.count))"), action: nil, keyEquivalent: "")
-        historyMenuItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        let historyTitle = historyEntries.isEmpty
+            ? L10n.tr("最近截图", "Recent Captures")
+            : L10n.tr("最近截图 (\(historyEntries.count))", "Recent Captures (\(historyEntries.count))")
+        let historyMenuItem = makeMenuItem(title: historyTitle, symbol: "clock.arrow.circlepath")
         let historySubmenu = NSMenu()
-        let openHistWindow = NSMenuItem(title: L10n.tr("打开截图历史管理...", "Open Capture History..."), action: #selector(openHistoryWindow), keyEquivalent: "h")
-        openHistWindow.target = self
-        historySubmenu.addItem(openHistWindow)
+        historySubmenu.addItem(makeMenuItem(
+            title: L10n.tr("打开截图历史管理…", "Open Capture History…"),
+            symbol: "rectangle.stack",
+            action: #selector(openHistoryWindow),
+            keyEquivalent: "h",
+            modifiers: [.command]
+        ))
         if !historyEntries.isEmpty {
             historySubmenu.addItem(.separator())
+            historySubmenu.addItem(.sectionHeader(title: L10n.tr("点击重新复制", "Click to Copy")))
             let df = DateFormatter()
-            df.dateFormat = "HH:mm:ss"
+            df.dateFormat = "HH:mm"
             for entry in historyEntries.prefix(8) {
                 let item = NSMenuItem(
-                    title: "\(df.string(from: entry.createdAt))  \(entry.sourceLabel) (\(entry.width)×\(entry.height))",
+                    title: "\(entry.sourceLabel)  \(entry.width)×\(entry.height)  ·  \(df.string(from: entry.createdAt))",
                     action: #selector(copyHistoryEntry(_:)),
                     keyEquivalent: ""
                 )
                 item.target = self
                 item.representedObject = entry.id
-                item.image = CaptureHistoryManager.shared.loadThumbnail(for: entry, maxSide: 32)
+                item.image = roundedMenuThumbnail(for: entry)
                 historySubmenu.addItem(item)
             }
         }
@@ -230,15 +352,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         menu.addItem(.separator())
 
-        // Unified Settings (Launch at Login, Save Dir, Shortcuts, Recording, Permissions, Updates)
-        let settingsItem = NSMenuItem(title: L10n.tr("偏好设置...", "Preferences..."), action: #selector(openSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        menu.addItem(settingsItem)
-
-        let quitItem = NSMenuItem(title: L10n.tr("退出 LumiShot", "Quit LumiShot"), action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        // Section 3: App
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("偏好设置…", "Settings…"),
+            symbol: "gearshape",
+            action: #selector(openSettings),
+            keyEquivalent: ",",
+            modifiers: [.command]
+        ))
+        menu.addItem(makeMenuItem(
+            title: L10n.tr("退出 LumiShot", "Quit LumiShot"),
+            symbol: "power",
+            action: #selector(quitApp),
+            keyEquivalent: "q",
+            modifiers: [.command]
+        ))
     }
 
     private func setupHotkeys() {

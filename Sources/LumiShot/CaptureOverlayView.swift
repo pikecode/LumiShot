@@ -78,7 +78,9 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var activeLineWidth: CGFloat
     private var activeTextHasBackground: Bool
     private var activeRectMaskMode: Bool
-    private var history = AnnotationHistory()
+    private var history = AnnotationHistory() {
+        didSet { refreshHistoryButtons() }
+    }
     private var currentAnnotation: AnnotationItem?
     private var selectedAnnotationID: UUID?
     private var editingExistingTextID: UUID?
@@ -101,6 +103,8 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var toolbarContainer: NSVisualEffectView?
     private var subToolbarContainer: NSVisualEffectView?
     private var toolButtons: [AnnotationTool: NSButton] = [:]
+    private var undoButton: NSButton?
+    private var redoButton: NSButton?
     private var colorButtons: [NSButton] = []
     private var widthButtons: [NSButton] = []
     private var textBgToggleButton: NSButton?
@@ -888,6 +892,55 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Keyboard Events
 
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Let the inline text editor receive native Edit menu shortcuts (⌘C/V/X/A/Z) while editing text
+        guard activeTextField == nil else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if handleCommandShortcut(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func handleCommandShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command),
+              let ch = event.charactersIgnoringModifiers?.lowercased() else {
+            return false
+        }
+
+        // Cmd+Z / Cmd+Shift+Z -> Undo / Redo
+        if ch == "z" {
+            if flags.contains(.shift) {
+                performRedo()
+            } else {
+                performUndo()
+            }
+            return true
+        }
+
+        guard case .selected = state else { return false }
+
+        // Cmd+Shift+S -> Quick Save directly to default directory; Cmd+S -> Save dialog
+        if ch == "s" {
+            if flags.contains(.shift) {
+                performQuickSaveAction()
+            } else {
+                performSaveAction()
+            }
+            return true
+        }
+
+        // Cmd+C -> Copy
+        if ch == "c" {
+            performCopyAction()
+            return true
+        }
+
+        return false
+    }
+
     public override func keyDown(with event: NSEvent) {
         // ESC
         if event.keyCode == 53 {
@@ -906,33 +959,11 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        if handleCommandShortcut(event) {
+            return
+        }
+
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        // Cmd+Z / Cmd+Shift+Z -> Undo / Redo
-        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
-            if flags.contains(.shift) {
-                performRedo()
-            } else {
-                performUndo()
-            }
-            return
-        }
-
-        // Cmd+Shift+S -> Quick Save directly to default directory; Cmd+S -> Save dialog
-        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s", case .selected = state {
-            if flags.contains(.shift) {
-                performQuickSaveAction()
-            } else {
-                performSaveAction()
-            }
-            return
-        }
-
-        // Cmd+C -> Copy
-        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c", case .selected = state {
-            performCopyAction()
-            return
-        }
 
         // Plain 'C' -> Copy hovered color HEX when idle or loupe visible
         if flags.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "c" {
@@ -1214,10 +1245,18 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         stack.addArrangedSubview(makeSeparator())
 
-        // Undo
-        stack.addArrangedSubview(makeToolbarButton(symbol: "arrow.uturn.backward", tooltip: L10n.tr("撤销 (⌘Z)", "Undo (⌘Z)"), tint: nil) { [weak self] in
+        // Undo & Redo
+        let uBtn = makeToolbarButton(symbol: "arrow.uturn.backward", tooltip: L10n.tr("撤销 (⌘Z)", "Undo (⌘Z)"), tint: nil) { [weak self] in
             self?.performUndo()
-        })
+        }
+        undoButton = uBtn
+        stack.addArrangedSubview(uBtn)
+
+        let rBtn = makeToolbarButton(symbol: "arrow.uturn.forward", tooltip: L10n.tr("重做 (⇧⌘Z)", "Redo (⇧⌘Z)"), tint: nil) { [weak self] in
+            self?.performRedo()
+        }
+        redoButton = rBtn
+        stack.addArrangedSubview(rBtn)
 
         stack.addArrangedSubview(makeSeparator())
 
@@ -1445,6 +1484,14 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         addSubview(subBar)
         subToolbarContainer = subBar
         refreshSubToolbarHighlights()
+        refreshHistoryButtons()
+    }
+
+    private func refreshHistoryButtons() {
+        undoButton?.isEnabled = history.canUndo
+        undoButton?.alphaValue = history.canUndo ? 1.0 : 0.35
+        redoButton?.isEnabled = history.canRedo
+        redoButton?.alphaValue = history.canRedo ? 1.0 : 0.35
     }
 
     private func makeToolbarButton(symbol: String, tooltip: String, tint: NSColor?, action: @escaping () -> Void) -> NSButton {

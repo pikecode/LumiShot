@@ -9,7 +9,7 @@ public enum CarbonModifierMask {
     public static let control: UInt32 = 1 << 12    // controlKey (4096)
 }
 
-public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
+public enum ShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable {
     case capture = "capture"
     case repeatCapture = "repeatCapture"
     case scrollingCapture = "scrollingCapture"
@@ -64,7 +64,7 @@ public enum ShortcutAction: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-public struct KeyCombo: Codable, Equatable, Hashable {
+public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
     public var keyCode: UInt32
     public var carbonModifiers: UInt32
 
@@ -102,6 +102,21 @@ public struct KeyCombo: Codable, Equatable, Hashable {
         parts.append(keyName)
         return parts.joined()
     }
+
+    /// Key equivalent string suitable for `NSMenuItem.keyEquivalent` so macOS renders native right-aligned shortcuts.
+    public var menuKeyEquivalent: String {
+        KeyCodeMapper.menuKeyEquivalent(for: keyCode) ?? ""
+    }
+
+    /// Modifier flags suitable for `NSMenuItem.keyEquivalentModifierMask`.
+    public var menuModifierMask: NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if (carbonModifiers & CarbonModifierMask.command) != 0 { flags.insert(.command) }
+        if (carbonModifiers & CarbonModifierMask.shift) != 0   { flags.insert(.shift) }
+        if (carbonModifiers & CarbonModifierMask.option) != 0  { flags.insert(.option) }
+        if (carbonModifiers & CarbonModifierMask.control) != 0 { flags.insert(.control) }
+        return flags
+    }
 }
 
 public enum KeyCodeMapper {
@@ -122,9 +137,37 @@ public enum KeyCodeMapper {
     public static func symbol(for keyCode: UInt32) -> String? {
         map[keyCode]
     }
+
+    public static func menuKeyEquivalent(for keyCode: UInt32) -> String? {
+        switch keyCode {
+        case 0x31: return " "
+        case 0x24: return "\r"
+        case 0x30: return "\t"
+        case 0x33: return "\u{08}"
+        case 0x7A: return String(UnicodeScalar(NSF1FunctionKey)!)
+        case 0x78: return String(UnicodeScalar(NSF2FunctionKey)!)
+        case 0x63: return String(UnicodeScalar(NSF3FunctionKey)!)
+        case 0x76: return String(UnicodeScalar(NSF4FunctionKey)!)
+        case 0x60: return String(UnicodeScalar(NSF5FunctionKey)!)
+        case 0x61: return String(UnicodeScalar(NSF6FunctionKey)!)
+        case 0x62: return String(UnicodeScalar(NSF7FunctionKey)!)
+        case 0x64: return String(UnicodeScalar(NSF8FunctionKey)!)
+        case 0x65: return String(UnicodeScalar(NSF9FunctionKey)!)
+        case 0x6D: return String(UnicodeScalar(NSF10FunctionKey)!)
+        case 0x67: return String(UnicodeScalar(NSF11FunctionKey)!)
+        case 0x6F: return String(UnicodeScalar(NSF12FunctionKey)!)
+        case 0x7B: return String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+        case 0x7C: return String(UnicodeScalar(NSRightArrowFunctionKey)!)
+        case 0x7D: return String(UnicodeScalar(NSDownArrowFunctionKey)!)
+        case 0x7E: return String(UnicodeScalar(NSUpArrowFunctionKey)!)
+        default:
+            guard let sym = map[keyCode], sym.count == 1 else { return nil }
+            return sym.lowercased()
+        }
+    }
 }
 
-public enum ImageSaveFormat: String, CaseIterable, Codable, Identifiable {
+public enum ImageSaveFormat: String, CaseIterable, Codable, Identifiable, Sendable {
     case png = "png"
     case jpeg = "jpg"
 
@@ -137,7 +180,7 @@ public enum ImageSaveFormat: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-public enum VideoSaveFormat: String, CaseIterable, Codable, Identifiable {
+public enum VideoSaveFormat: String, CaseIterable, Codable, Identifiable, Sendable {
     case mp4 = "mp4"
     case gif = "gif"
 

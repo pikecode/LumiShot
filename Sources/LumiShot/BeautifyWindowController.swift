@@ -375,31 +375,42 @@ public final class BeautifyWindowController: NSWindowController {
     }
 }
 
-/// Custom window supporting standard ESC / Cmd+C / Cmd+S shortcuts inside the beautify studio.
+/// Custom window supporting standard ESC / Cmd+C / Cmd+S / Cmd+W shortcuts inside the beautify studio.
 private final class BeautifyPanelWindow: NSWindow {
     var onCopyShortcut: (() -> Void)?
     var onSaveShortcut: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        close()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c":
+                onCopyShortcut?()
+                return true
+            case "s":
+                onSaveShortcut?()
+                return true
+            case "w":
+                close()
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
             close()
             return
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command) {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c":
-                onCopyShortcut?()
-                return
-            case "s":
-                onSaveShortcut?()
-                return
-            case "w":
-                close()
-                return
-            default:
-                break
-            }
+        if performKeyEquivalent(with: event) {
+            return
         }
         super.keyDown(with: event)
     }
