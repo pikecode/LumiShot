@@ -10,6 +10,7 @@ public final class RecordingOverlayEffects {
     public static let shared = RecordingOverlayEffects()
 
     private var recordingRegion: CGRect = .zero
+    private var isPaused = false
     private var clickMonitor: Any?
     private var keyMonitor: Any?
     private var keystrokePanel: NSPanel?
@@ -21,6 +22,7 @@ public final class RecordingOverlayEffects {
 
     public func start(in regionAppKitRect: CGRect, showClicks: Bool, showKeystrokes: Bool) {
         stop()
+        isPaused = false
         recordingRegion = regionAppKitRect
 
         if showClicks {
@@ -28,7 +30,8 @@ public final class RecordingOverlayEffects {
                 let isRight = (event.type == .rightMouseDown)
                 let loc = NSEvent.mouseLocation
                 Task { @MainActor [weak self] in
-                    self?.spawnClickRipple(at: loc, isRightClick: isRight)
+                    guard let self, !self.isPaused else { return }
+                    self.spawnClickRipple(at: loc, isRightClick: isRight)
                 }
             }
         }
@@ -37,9 +40,19 @@ public final class RecordingOverlayEffects {
             keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let text = Self.formatKeystroke(event: event) else { return }
                 Task { @MainActor [weak self] in
-                    self?.showKeystroke(text)
+                    guard let self, !self.isPaused else { return }
+                    self.showKeystroke(text)
                 }
             }
+        }
+    }
+
+    public func setPaused(_ paused: Bool) {
+        isPaused = paused
+        if paused {
+            keystrokeHideTimer?.invalidate()
+            keystrokeHideTimer = nil
+            keystrokePanel?.orderOut(nil)
         }
     }
 

@@ -5,7 +5,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// 屏幕内的逻辑点坐标，重新截图时由新快照决定实际像素倍率。
-public struct CaptureRegion {
+public struct CaptureRegion: Sendable {
     public let displayID: CGDirectDisplayID
     public let screenSize: CGSize
     public let rect: CGRect
@@ -182,22 +182,17 @@ public enum VideoToGIFConverter {
         CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
 
         // 按累计时间取整到 GIF 的百分之一秒，避免逐帧舍入造成总时长漂移。
+        let maxTimestamp = max(0, rawSeconds - 0.001)
         var elapsed = 0
         for i in 0..<frameCount {
             try Task.checkCancellation()
-            let seconds = start + totalSeconds * Double(i) / Double(frameCount)
+            let seconds = min(start + totalSeconds * Double(i) / Double(frameCount), maxTimestamp)
             let t = CMTime(seconds: seconds, preferredTimescale: 60000)
             let image = try await generator.image(at: t).image
             let next = Int((totalSeconds * 100 * Double(i + 1) / Double(frameCount)).rounded())
             let delay = Double(next - elapsed) / 100
             elapsed = next
-            let properties: [String: Any] = [
-                kCGImagePropertyGIFDictionary as String: [
-                    kCGImagePropertyGIFUnclampedDelayTime as String: delay,
-                    kCGImagePropertyGIFDelayTime as String: delay
-                ]
-            ]
-            CGImageDestinationAddImage(dest, image, properties as CFDictionary)
+            appendGIFFrame(image, delay: delay, to: dest)
         }
 
         guard CGImageDestinationFinalize(dest) else {
@@ -206,6 +201,18 @@ public enum VideoToGIFConverter {
         let savedURL = try output.finish()
         completed = true
         return ConversionResult(url: savedURL, wasTruncated: wasTruncated, exportedSeconds: totalSeconds)
+    }
+
+    private static func appendGIFFrame(_ image: CGImage, delay: Double, to dest: CGImageDestination) {
+        autoreleasepool {
+            let properties: [String: Any] = [
+                kCGImagePropertyGIFDictionary as String: [
+                    kCGImagePropertyGIFUnclampedDelayTime as String: delay,
+                    kCGImagePropertyGIFDelayTime as String: delay
+                ]
+            ]
+            CGImageDestinationAddImage(dest, image, properties as CFDictionary)
+        }
     }
 
     public static func writeGIF(frames: [CGImage], fps: Int, to url: URL) -> Bool {

@@ -18,6 +18,7 @@ final class CapturePreviewPanel: NSPanel {
     private var infoLabel: NSTextField?
     private var dragThumbView: DraggableFileThumbView?
     private var convertGIFButton: ActionButton?
+    private var conversionTask: Task<Void, Never>?
 
     static func present(_ result: Result) {
         if case .screenshot = result, !AppSettingsStore.shared.showCapturePreview { return }
@@ -237,30 +238,38 @@ final class CapturePreviewPanel: NSPanel {
     }
 
     private func convertCurrentMP4ToGIF() {
-        guard let srcURL = recordingURL else { return }
+        guard let srcURL = recordingURL, conversionTask == nil else { return }
         dismissTimer?.invalidate()
         convertGIFButton?.isEnabled = false
-        Task {
+        conversionTask = Task {
             defer {
+                conversionTask = nil
                 convertGIFButton?.title = L10n.tr("转 GIF", "To GIF")
                 convertGIFButton?.isEnabled = recordingURL == srcURL
-                scheduleDismiss(after: 12)
+                if Self.activePanel === self {
+                    scheduleDismiss(after: 12)
+                }
             }
             do {
                 let duration = try await AVURLAsset(url: srcURL).load(.duration).seconds
+                guard !Task.isCancelled, Self.activePanel === self else { return }
                 guard duration.isFinite, duration >= 0.02 else { throw CocoaError(.fileReadCorruptFile) }
-                guard Self.activePanel === self, let clip = chooseClip(duration: duration) else { return }
+                guard let clip = chooseClip(duration: duration), !Task.isCancelled, Self.activePanel === self else { return }
                 convertGIFButton?.title = L10n.tr("转换中…", "Converting…")
                 ImageIOHelper.captureActions.enter()
                 defer { ImageIOHelper.captureActions.leave() }
                 let result = try await VideoToGIFConverter.convert(mp4URL: srcURL, clip: clip)
+                guard !Task.isCancelled, Self.activePanel === self else { return }
                 let url = result.url
                 recordingURL = url
                 infoLabel?.stringValue = formattedFileInfo(for: url)
                 dragThumbView?.updateFile(url: url, image: generateThumbnail(for: url))
                 convertGIFButton?.isHidden = true
                 FloatingHUDToast.show(L10n.tr("GIF 已生成，可直接拖走：\(url.lastPathComponent)", "GIF ready to drag: \(url.lastPathComponent)"), duration: 2.8)
+            } catch is CancellationError {
+                return
             } catch {
+                guard Self.activePanel === self else { return }
                 FloatingHUDToast.show(L10n.tr("转换 GIF 失败：\(error.localizedDescription)", "GIF conversion failed: \(error.localizedDescription)"), icon: "xmark.circle")
             }
         }
@@ -320,6 +329,8 @@ final class CapturePreviewPanel: NSPanel {
     }
 
     private func closeNow() {
+        conversionTask?.cancel()
+        conversionTask = nil
         dismissTimer?.invalidate()
         dismissTimer = nil
         orderOut(nil)

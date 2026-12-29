@@ -573,6 +573,7 @@ public final class ScreenRecorderController: NSObject {
         guard isRecording else { return }
         isPaused.toggle()
         outputHandler?.setPaused(isPaused)
+        RecordingOverlayEffects.shared.setPaused(isPaused)
         if isPaused {
             systemMeter?.doubleValue = 0
             micMeter?.doubleValue = 0
@@ -659,8 +660,12 @@ public final class ScreenRecorderController: NSObject {
 
     private func handleExternalStreamStop(error: Error) {
         guard isRecording else { return }
-        FloatingHUDToast.show(L10n.tr("系统停止了屏幕共享，正在保存已录内容...", "Screen sharing stopped by system, saving..."), icon: "exclamationmark.triangle", duration: 2.5)
-        stopRecording(discard: false)
+        let nsErr = error as NSError
+        let msg = nsErr.domain == "LumiShot.Writer"
+            ? L10n.tr("录屏写入失败，请检查磁盘空间：\(error.localizedDescription)", "Recording write failed (check disk space): \(error.localizedDescription)")
+            : L10n.tr("系统停止了屏幕共享，正在保存已录内容...", "Screen sharing stopped by system, saving...")
+        FloatingHUDToast.show(msg, icon: "exclamationmark.triangle", duration: 3.0)
+        stopRecording(discard: nsErr.domain == "LumiShot.Writer")
     }
 
     private func cleanupUI() {
@@ -796,6 +801,8 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
     private var micInput: AVAssetWriterInput?
     private var timeline = RecordingTimeline()
     private var isFinished = false
+    private var didNotifyFailure = false
+    private let shouldMixDualAudio: Bool
 
     // Streaming GIF writer (writes frames directly to CGImageDestination with accurate variable PTS delays + autoreleasepool)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -812,6 +819,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
     ) throws {
         self.output = try CaptureOutput(to: outputURL)
         self.format = format
+        self.shouldMixDualAudio = (format == .mp4 && recordSystemAudio && recordMicrophone)
         super.init()
 
         if format == .mp4 {
@@ -901,10 +909,13 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
         guard sampleBuffer.isValid else { return }
 
         var shouldNotifyGIFLimit = false
+        var writerFailureError: Error?
         lock.lock()
         defer {
             lock.unlock()
-            if shouldNotifyGIFLimit {
+            if let err = writerFailureError {
+                onStreamStoppedWithError?(err)
+            } else if shouldNotifyGIFLimit {
                 onGIFFrameLimitReached?()
             }
         }
@@ -928,7 +939,19 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
         }
 
         // MP4 Pipeline
-        guard let writer = assetWriter, writer.status == .writing else { return }
+        guard let writer = assetWriter else { return }
+        if writer.status == .failed {
+            if !didNotifyFailure {
+                didNotifyFailure = true
+                writerFailureError = NSError(
+                    domain: "LumiShot.Writer",
+                    code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: writer.error?.localizedDescription ?? L10n.tr("视频编码写入异常", "Video writer failed")]
+                )
+            }
+            return
+        }
+        guard writer.status == .writing else { return }
 
         // Check video frame status
         if type == .screen {
@@ -958,27 +981,40 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
         }
         let adjustedPTS = next.pts
 
+        var appendSucceeded = true
         switch track {
         case .video:
             guard let vIn = videoInput, vIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
-            if vIn.append(retimed) {
+            appendSucceeded = vIn.append(retimed)
+            if appendSucceeded {
                 timeline.recordAppended(track: .video, adjustedPTS: adjustedPTS)
             }
         case .systemAudio:
             guard let aIn = audioInput, aIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
-            if aIn.append(retimed) {
+            appendSucceeded = aIn.append(retimed)
+            if appendSucceeded {
                 systemLevel.append(sampleBuffer)
                 timeline.recordAppended(track: .systemAudio, adjustedPTS: adjustedPTS)
             }
         case .microphone:
             guard let mIn = micInput, mIn.isReadyForMoreMediaData,
                   let retimed = retimeSampleBuffer(sampleBuffer, newPTS: adjustedPTS) else { return }
-            if mIn.append(retimed) {
+            appendSucceeded = mIn.append(retimed)
+            if appendSucceeded {
                 micLevel.append(sampleBuffer)
                 timeline.recordAppended(track: .microphone, adjustedPTS: adjustedPTS)
             }
+        }
+
+        if !appendSucceeded && writer.status == .failed && !didNotifyFailure {
+            didNotifyFailure = true
+            writerFailureError = NSError(
+                domain: "LumiShot.Writer",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: writer.error?.localizedDescription ?? L10n.tr("视频编码写入异常", "Video writer failed")]
+            )
         }
     }
 
@@ -1020,6 +1056,11 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, SCStreamDel
             guard writer.status == .completed else {
                 try? FileManager.default.removeItem(at: output.workingURL)
                 return nil
+            }
+            if shouldMixDualAudio {
+                // Fast video-passthrough + audio mixdown so players always play system + mic audio together.
+                // On any error, safely keep the original recorded MP4 rather than losing the recording.
+                _ = try? await AudioTrackMixer.mixDualAudioTracksIfNeeded(at: output.workingURL)
             }
         }
         // 编码已成功，改名失败时仍保留可播放的文件。

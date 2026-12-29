@@ -24,7 +24,8 @@ public final class ImageStitcher: @unchecked Sendable {
     private let lock = NSLock()
 
     /// Accumulated stitched strips (top-to-bottom in CGImage coordinates: row 0 is top).
-    private var stitchedRGBA: [UInt8] = []
+    /// Stored as Foundation Data so bridging to CFData for CGImage creation is zero-copy.
+    private var stitchedRGBA = Data()
     private var canvasWidth: Int = 0
     private var canvasHeight: Int = 0
 
@@ -36,7 +37,7 @@ public final class ImageStitcher: @unchecked Sendable {
     private var detectedFooterHeight: Int = 0
 
     /// Incremental lightweight thumbnail buffer so live sidebar previews never copy the full-resolution stitchedRGBA.
-    private var thumbRGBA: [UInt8] = []
+    private var thumbRGBA = Data()
     private var thumbWidth: Int = 0
     private var thumbHeight: Int = 0
     private var thumbFooterRows: Int = 0
@@ -54,18 +55,22 @@ public final class ImageStitcher: @unchecked Sendable {
 
     public func reset() {
         lock.withLock {
-            stitchedRGBA.removeAll(keepingCapacity: false)
-            canvasWidth = 0
-            canvasHeight = 0
-            lastFrameGray = nil
-            lastFrameHeight = 0
-            detectedFooterHeight = 0
-            thumbRGBA.removeAll(keepingCapacity: false)
-            thumbWidth = 0
-            thumbHeight = 0
-            thumbFooterRows = 0
-            _acceptedFrameCount = 0
+            resetLocked()
         }
+    }
+
+    private func resetLocked() {
+        stitchedRGBA = Data()
+        canvasWidth = 0
+        canvasHeight = 0
+        lastFrameGray = nil
+        lastFrameHeight = 0
+        detectedFooterHeight = 0
+        thumbRGBA = Data()
+        thumbWidth = 0
+        thumbHeight = 0
+        thumbFooterRows = 0
+        _acceptedFrameCount = 0
     }
 
     /// Appends a new vertically scrolled frame. Returns update metadata.
@@ -95,7 +100,7 @@ public final class ImageStitcher: @unchecked Sendable {
         if lastFrameGray == nil || width != canvasWidth {
             canvasWidth = width
             canvasHeight = height
-            stitchedRGBA = rgba
+            stitchedRGBA = Data(rgba)
             lastFrameGray = gray
             lastFrameHeight = height
             detectedFooterHeight = 0
@@ -103,7 +108,7 @@ public final class ImageStitcher: @unchecked Sendable {
 
             // Initialize incremental thumbnail buffer
             thumbWidth = min(width, previewMaxWidth)
-            thumbRGBA.removeAll(keepingCapacity: false)
+            thumbRGBA = Data()
             thumbHeight = 0
             thumbFooterRows = 0
             appendDownsampledRowsToThumbnail(fromRGBA: rgba, srcWidth: width, startRow: 0, endRow: height)
@@ -235,27 +240,42 @@ public final class ImageStitcher: @unchecked Sendable {
 
     public func makeStitchedImage() -> CGImage? {
         lock.withLock {
-            guard canvasWidth > 0, canvasHeight > 0, stitchedRGBA.count == canvasWidth * canvasHeight * 4 else {
-                return nil
-            }
-            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-            let data = Data(stitchedRGBA)
-            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-            return CGImage(
-                width: canvasWidth,
-                height: canvasHeight,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: canvasWidth * 4,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo,
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: true,
-                intent: .defaultIntent
-            )
+            buildCGImage(from: stitchedRGBA, width: canvasWidth, height: canvasHeight)
         }
+    }
+
+    /// Exports the final stitched CGImage and immediately transfers/releases internal pixel buffers
+    /// so peak memory does not double during finalization of tall Retina captures.
+    public func takeStitchedImage() -> CGImage? {
+        lock.withLock {
+            let width = canvasWidth
+            let height = canvasHeight
+            let data = stitchedRGBA
+            resetLocked()
+            return buildCGImage(from: data, width: width, height: height)
+        }
+    }
+
+    private func buildCGImage(from data: Data, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0, data.count == width * height * 4 else {
+            return nil
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 
     public var currentSize: CGSize {
@@ -272,8 +292,7 @@ public final class ImageStitcher: @unchecked Sendable {
             }
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-            let data = Data(thumbRGBA)
-            guard let provider = CGDataProvider(data: data as CFData),
+            guard let provider = CGDataProvider(data: thumbRGBA as CFData),
                   let thumbImg = CGImage(
                     width: thumbWidth,
                     height: thumbHeight,

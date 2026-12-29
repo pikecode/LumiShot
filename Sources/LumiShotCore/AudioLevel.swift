@@ -4,7 +4,7 @@ import Accelerate
 import Foundation
 
 /// 复用录屏已收到的 PCM 数据，按通道取峰值，不保留声音样本。
-public struct AudioLevel {
+public struct AudioLevel: Sendable {
     private var peak: Float = 0
 
     public init() {}

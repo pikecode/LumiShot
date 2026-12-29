@@ -1,6 +1,6 @@
 import CoreGraphics
 
-public enum SelectionSizing: Equatable {
+public enum SelectionSizing: Equatable, Sendable {
     case free
     case pixels(Int, Int)
     case ratio(Int, Int)

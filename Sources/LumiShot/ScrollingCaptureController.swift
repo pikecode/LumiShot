@@ -54,7 +54,9 @@ public final class ScrollingCaptureController {
     public static let shared = ScrollingCaptureController()
 
     private var targetRect: CGRect = .zero
-    private let stitcher = ImageStitcher()
+    private var stitcher: ImageStitcher?
+    private var sessionID = UUID()
+    private var screenChangeObserver: NSObjectProtocol?
     private var captureSession: ScreenCaptureService.ScrollingRegionCaptureSession?
     private var inFlightCaptureTask: Task<Void, Never>?
     private var borderWindow: RegionBorderWindow?
@@ -77,12 +79,15 @@ public final class ScrollingCaptureController {
     public func start(region appKitRect: CGRect) {
         guard !isActive else { return }
         isActive = true
+        let currentSessionID = UUID()
+        sessionID = currentSessionID
         targetRect = appKitRect
         captureSession = nil
-        stitcher.reset()
+        stitcher = ImageStitcher()
         isPaused = false
         isAutoScrolling = false
         consecutiveDuplicateCount = 0
+        startObservingScreenChanges()
 
         // Show border around region
         let border = RegionBorderWindow(targetAppKitRect: appKitRect, borderColor: .systemGreen)
@@ -99,15 +104,49 @@ public final class ScrollingCaptureController {
 
         // Prepare cached SCContentFilter once for the whole scrolling session, then poll every 160ms
         Task { @MainActor [weak self] in
-            guard let self, self.isActive else { return }
-            self.captureSession = try? await ScreenCaptureService.shared.makeScrollingRegionSession(appKitRect: appKitRect)
-            guard self.isActive else { return }
+            guard let self, self.isActive, self.sessionID == currentSessionID else { return }
+            let session = try? await ScreenCaptureService.shared.makeScrollingRegionSession(appKitRect: appKitRect)
+            guard self.isActive, self.sessionID == currentSessionID else { return }
+            guard let session else {
+                self.cleanup()
+                FloatingHUDToast.show(L10n.tr("无法启动滚动长截图，请检查显示器或录屏权限", "Could not start scrolling capture"), icon: "exclamationmark.triangle")
+                return
+            }
+            self.captureSession = session
             self.captureNextFrame()
             self.captureTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.captureNextFrame()
                 }
             }
+        }
+    }
+
+    private func startObservingScreenChanges() {
+        stopObservingScreenChanges()
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                let hasFrames = (self.stitcher?.acceptedFrameCount ?? 0) > 0
+                if hasFrames {
+                    FloatingHUDToast.show(L10n.tr("显示器已变化，已保存当前已拼接内容", "Displays changed; finishing current scrolling capture"), icon: "display.trianglebadge.exclamationmark")
+                    self.finishCapture()
+                } else {
+                    self.cancelCapture()
+                    FloatingHUDToast.show(L10n.tr("显示器已变化，已取消滚动长截图", "Displays changed; scrolling capture canceled"), icon: "display.trianglebadge.exclamationmark")
+                }
+            }
+        }
+    }
+
+    private func stopObservingScreenChanges() {
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenChangeObserver = nil
         }
     }
 
@@ -225,36 +264,35 @@ public final class ScrollingCaptureController {
     }
 
     private func captureNextFrame() {
-        guard isActive, !isPaused, !isCapturingFrame else { return }
+        guard isActive, !isPaused, !isCapturingFrame, let sessionStitcher = stitcher, let cachedSession = captureSession else { return }
         isCapturingFrame = true
-        let rect = targetRect
-        let cachedSession = captureSession
+        let currentSessionID = sessionID
 
-        inFlightCaptureTask = Task { [weak self, stitcher] in
+        inFlightCaptureTask = Task { [weak self] in
             defer {
                 Task { @MainActor [weak self] in
-                    self?.isCapturingFrame = false
+                    if self?.sessionID == currentSessionID {
+                        self?.isCapturingFrame = false
+                    }
                 }
             }
             guard !Task.isCancelled else { return }
 
-            let cgImg: CGImage?
-            if let session = cachedSession {
-                cgImg = try? await session.captureFrame()
-            } else {
-                cgImg = try? await ScreenCaptureService.shared.captureRegion(appKitRect: rect)
-            }
-            guard let cgImg, !Task.isCancelled else { return }
+            guard let cgImg = try? await cachedSession.captureFrame(), !Task.isCancelled else { return }
 
             // Perform thread-safe stitching off main actor to keep scrolling buttery smooth
-            let (update, previewThumb) = await Task.detached(priority: .userInitiated) { () -> (ImageStitcher.StitchUpdate, CGImage?) in
-                let upd = stitcher.appendFrame(cgImg)
-                let thumb = upd.appendedPixels > 0 ? stitcher.makePreviewThumbnail(maxWidth: 260) : nil
+            let result: (ImageStitcher.StitchUpdate, CGImage?)? = await Task.detached(priority: .userInitiated) {
+                guard !Task.isCancelled else { return nil }
+                let upd = sessionStitcher.appendFrame(cgImg)
+                guard !Task.isCancelled else { return nil }
+                let thumb = upd.appendedPixels > 0 ? sessionStitcher.makePreviewThumbnail(maxWidth: 260) : nil
                 return (upd, thumb)
             }.value
 
+            guard let (update, previewThumb) = result else { return }
+
             await MainActor.run { [weak self] in
-                guard let self, self.isActive, !Task.isCancelled else { return }
+                guard let self, self.isActive, self.sessionID == currentSessionID, !Task.isCancelled else { return }
                 if let thumb = previewThumb {
                     self.sidebarPreviewPanel?.update(thumbnail: thumb, totalHeight: update.totalHeight, frameCount: update.frameCount)
                 }
@@ -293,7 +331,7 @@ public final class ScrollingCaptureController {
         if isPaused {
             stopAutoScroll()
             pauseButton?.title = L10n.tr("继续", "Resume")
-            statusLabel?.stringValue = L10n.tr("已暂停 · 高度 \(Int(stitcher.currentSize.height))px", "Paused · \(Int(stitcher.currentSize.height))px")
+            statusLabel?.stringValue = L10n.tr("已暂停 · 高度 \(Int(stitcher?.currentSize.height ?? 0))px", "Paused · \(Int(stitcher?.currentSize.height ?? 0))px")
         } else {
             pauseButton?.title = L10n.tr("暂停", "Pause")
             statusLabel?.stringValue = L10n.tr("继续向下滚动页面...", "Keep scrolling down…")
@@ -352,7 +390,7 @@ public final class ScrollingCaptureController {
     private func finishCapture() {
         inFlightCaptureTask?.cancel()
         inFlightCaptureTask = nil
-        let finalImage = stitcher.makeStitchedImage()
+        let finalImage = stitcher?.takeStitchedImage()
         cleanup()
         guard let img = finalImage else {
             FloatingHUDToast.show(L10n.tr("未捕获到长截图内容", "No scrolling screenshot captured"), icon: "exclamationmark.circle")
@@ -366,6 +404,8 @@ public final class ScrollingCaptureController {
     }
 
     private func cleanup() {
+        sessionID = UUID()
+        stopObservingScreenChanges()
         stopAutoScroll()
         captureTimer?.invalidate()
         captureTimer = nil
@@ -383,8 +423,9 @@ public final class ScrollingCaptureController {
         pauseButton = nil
         isActive = false
         isCapturingFrame = false
-        // Immediately release large stitched RGBA buffers once capture completes or cancels
-        stitcher.reset()
+        // Immediately release large stitched RGBA buffers and detach per-session stitcher
+        stitcher?.reset()
+        stitcher = nil
     }
 }
 

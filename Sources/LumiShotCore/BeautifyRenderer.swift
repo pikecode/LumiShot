@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 
 /// Preset gradient backgrounds and options for one-click screenshot beautification.
-public struct BeautifyGradientPreset: Identifiable, Equatable {
+public struct BeautifyGradientPreset: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let startColor: RGBAColor
@@ -67,7 +67,7 @@ public struct BeautifyGradientPreset: Identifiable, Equatable {
     ]
 }
 
-public struct BeautifyConfig: Equatable {
+public struct BeautifyConfig: Equatable, Sendable {
     public var preset: BeautifyGradientPreset
     public var padding: CGFloat
     public var cornerRadius: CGFloat

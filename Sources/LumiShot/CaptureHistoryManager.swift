@@ -130,11 +130,11 @@ public final class CaptureHistoryManager {
         historyDir.appendingPathComponent(entry.fileName)
     }
 
+    /// Decodes the exact lossless original pixel buffer directly via ImageIO (unaffected by 1x/2x display scaling).
     public func loadCGImage(for entry: CaptureHistoryEntry) -> CGImage? {
         let url = fileURL(for: entry)
-        guard let nsImg = NSImage(contentsOf: url) else { return nil }
-        var rect = CGRect(origin: .zero, size: nsImg.size)
-        return nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
     /// Uses ImageIO hardware-accelerated thumbnail decoding + in-memory cache (avoids decoding full 4K PNGs!).
@@ -224,6 +224,12 @@ public final class CaptureHistoryManager {
     }
 
     private func loadFromDisk() {
+        // Clean up any orphaned temporary files left over from a prior crash or force-quit
+        if let items = try? FileManager.default.contentsOfDirectory(at: historyDir, includingPropertiesForKeys: nil) {
+            for item in items where item.lastPathComponent.hasPrefix(".") && item.pathExtension == "tmp" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
         guard let data = try? Data(contentsOf: indexFile),
               let decoded = try? JSONDecoder().decode([CaptureHistoryEntry].self, from: data) else {
             entries = []

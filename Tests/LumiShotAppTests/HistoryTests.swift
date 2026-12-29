@@ -67,5 +67,16 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(loaded.entries.count, 20)
         XCTAssertEqual(loaded.entries.last?.createdAt, today.addingTimeInterval(2))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 21)
+
+        // Verify startup cleans orphaned .tmp files left by crashes and loads lossless original pixel dimensions
+        let orphanTmp = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try Data([1, 2, 3]).write(to: orphanTmp)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanTmp.path))
+        let reloaded = CaptureHistoryManager(directory: directory, settings: settings)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanTmp.path))
+        let firstEntry = try XCTUnwrap(reloaded.entries.first)
+        let decoded = try XCTUnwrap(reloaded.loadCGImage(for: firstEntry))
+        XCTAssertEqual(decoded.width, 60)
+        XCTAssertEqual(decoded.height, 80)
     }
 }

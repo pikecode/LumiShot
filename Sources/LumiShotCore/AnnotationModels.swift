@@ -3,7 +3,7 @@ import CoreGraphics
 import CoreImage
 import AppKit
 
-public enum AnnotationTool: String, CaseIterable, Identifiable {
+public enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case none
     case rectangle
     case ellipse
@@ -51,7 +51,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
     }
 }
 
-public struct RGBAColor: Equatable, Codable {
+public struct RGBAColor: Equatable, Codable, Sendable {
     public var r: CGFloat
     public var g: CGFloat
     public var b: CGFloat
@@ -86,7 +86,7 @@ public struct RGBAColor: Equatable, Codable {
 
 /// Coordinates are stored in selection-local coordinates with origin at the bottom-left of the selection
 /// (standard AppKit coordinate space matching NSView).
-public struct AnnotationItem: Identifiable, Equatable {
+public struct AnnotationItem: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var tool: AnnotationTool
     public var startPoint: CGPoint
@@ -144,7 +144,7 @@ public struct AnnotationItem: Identifiable, Equatable {
 }
 
 /// Snapshot-based Undo/Redo stack for all annotation edits (add, delete, move, resize, restyle, text edit).
-public struct AnnotationHistory {
+public struct AnnotationHistory: Sendable {
     public private(set) var items: [AnnotationItem] = []
     private var undoStack: [[AnnotationItem]] = []
     private var redoStack: [[AnnotationItem]] = []
@@ -214,7 +214,7 @@ public struct AnnotationHistory {
     }
 }
 
-public enum AnnotationHandle: Equatable {
+public enum AnnotationHandle: Equatable, Sendable {
     case start
     case end
     case topLeft

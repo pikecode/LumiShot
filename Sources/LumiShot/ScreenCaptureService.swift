@@ -110,28 +110,40 @@ public final class ScreenCaptureService {
             }
         }
 
-        // Capture each screen (extract Sendable metadata on MainActor first)
+        // Capture all connected displays in parallel to minimize multi-monitor latency and frame skew
         let displayMetas: [(displayID: CGDirectDisplayID, scale: CGFloat)] = await MainActor.run {
             NSScreen.screens.map { (ScreenCoordinateConverter.displayID(for: $0), $0.backingScaleFactor) }
         }
-        var rawCaptures: [(displayID: CGDirectDisplayID, cgImage: CGImage, scale: CGFloat)] = []
-
+        let excludedWindows = content.windows.filter { transientOwnWindowIDs.contains($0.windowID) }
+        var jobs: [(displayID: CGDirectDisplayID, scale: CGFloat, filter: SCContentFilter, config: SCStreamConfiguration)] = []
         for meta in displayMetas {
             guard let scDisplay = content.displays.first(where: { $0.displayID == meta.displayID }) else { continue }
-
             // Exclude only transient HUD/overlay windows so user-visible Settings/Pin/History windows stay visible & capturable
-            let excluded = content.windows.filter { transientOwnWindowIDs.contains($0.windowID) }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
-
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: excludedWindows)
             let config = SCStreamConfiguration()
             config.width = Int(CGFloat(scDisplay.width) * meta.scale)
             config.height = Int(CGFloat(scDisplay.height) * meta.scale)
             config.showsCursor = false
             config.capturesAudio = false
             config.scalesToFit = false
+            jobs.append((meta.displayID, meta.scale, filter, config))
+        }
 
-            let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            rawCaptures.append((meta.displayID, cgImg, meta.scale))
+        let rawCaptures: [(displayID: CGDirectDisplayID, cgImage: CGImage, scale: CGFloat)] = try await withThrowingTaskGroup(
+            of: (CGDirectDisplayID, CGImage, CGFloat).self
+        ) { group in
+            for job in jobs {
+                group.addTask {
+                    let cgImg = try await SCScreenshotManager.captureImage(contentFilter: job.filter, configuration: job.config)
+                    return (job.displayID, cgImg, job.scale)
+                }
+            }
+            var collected: [(CGDirectDisplayID, CGImage, CGFloat)] = []
+            collected.reserveCapacity(jobs.count)
+            for try await item in group {
+                collected.append(item)
+            }
+            return collected
         }
 
         let captured = rawCaptures
