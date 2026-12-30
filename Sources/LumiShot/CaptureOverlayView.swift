@@ -406,21 +406,30 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         nsStr.draw(at: CGPoint(x: rect.minX + padX, y: rect.minY + padY), withAttributes: attrs)
     }
 
-    private func drawLoupeMagnifier(in ctx: CGContext, at pt: CGPoint) {
-        let gridCount = 11 // 11x11 pixels zoomed
+    private func loupeContainerRect(at pt: CGPoint) -> CGRect {
+        let gridCount = 11
         let cellSize: CGFloat = 11
         let zoomSize = CGFloat(gridCount) * cellSize // 121
         let infoHeight: CGFloat = 42
         let totalW = zoomSize
         let totalH = zoomSize + infoHeight
 
-        // Position loupe near cursor without leaving screen bounds
         var lx = pt.x + 22
         var ly = pt.y - totalH - 22
         if lx + totalW > bounds.width - 10 { lx = pt.x - totalW - 22 }
         if ly < 10 { ly = pt.y + 22 }
+        return CGRect(x: lx, y: ly, width: totalW, height: totalH)
+    }
 
-        let containerRect = CGRect(x: lx, y: ly, width: totalW, height: totalH)
+    private func drawLoupeMagnifier(in ctx: CGContext, at pt: CGPoint) {
+        let gridCount = 11 // 11x11 pixels zoomed
+        let cellSize: CGFloat = 11
+        let zoomSize = CGFloat(gridCount) * cellSize // 121
+        let infoHeight: CGFloat = 42
+
+        let containerRect = loupeContainerRect(at: pt)
+        let lx = containerRect.minX
+        let ly = containerRect.minY
         let zoomRect = CGRect(x: lx, y: ly + infoHeight, width: zoomSize, height: zoomSize)
 
         ctx.saveGState()
@@ -432,29 +441,40 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         ctx.setFillColor(NSColor(white: 0.10, alpha: 0.92).cgColor)
         ctx.fill(containerRect)
 
-        // Draw zoomed pixels directly via zero-copy pixel reader
-        let scaleX = CGFloat(pixelReader.width) / bounds.width
-        let scaleY = CGFloat(pixelReader.height) / bounds.height
+        // Draw zoomed 11x11 pixel region in a single nearest-neighbor CGImage draw call
+        ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fill(zoomRect)
+
+        let imgW = snapshot.cgImage.width
+        let imgH = snapshot.cgImage.height
+        let scaleX = CGFloat(imgW) / bounds.width
+        let scaleY = CGFloat(imgH) / bounds.height
         let centerPX = Int((pt.x * scaleX).rounded())
         let centerPY = Int(((bounds.height - pt.y) * scaleY).rounded())
         let half = gridCount / 2
 
-        for row in 0..<gridCount {
-            for col in 0..<gridCount {
-                let sx = centerPX + (col - half)
-                let sy = centerPY + (row - half)
-                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
-                if let rgb = pixelReader.rgb(atX: sx, y: sy) {
-                    r = CGFloat(rgb.r) / 255.0
-                    g = CGFloat(rgb.g) / 255.0
-                    b = CGFloat(rgb.b) / 255.0
-                }
-                let cellX = zoomRect.minX + CGFloat(col) * cellSize
-                // Flip row because pixel Y goes downward while AppKit Y goes upward
-                let cellY = zoomRect.maxY - CGFloat(row + 1) * cellSize
-                ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
-                ctx.fill(CGRect(x: cellX, y: cellY, width: cellSize, height: cellSize))
-            }
+        let srcX0 = centerPX - half
+        let srcY0 = centerPY - half
+        let cropX0 = max(0, srcX0)
+        let cropY0 = max(0, srcY0)
+        let cropX1 = min(imgW, srcX0 + gridCount)
+        let cropY1 = min(imgH, srcY0 + gridCount)
+
+        if cropX1 > cropX0 && cropY1 > cropY0,
+           let cropped = snapshot.cgImage.cropping(to: CGRect(x: cropX0, y: cropY0, width: cropX1 - cropX0, height: cropY1 - cropY0)) {
+            let colStart = cropX0 - srcX0
+            let rowStart = cropY0 - srcY0
+            let rowCount = cropY1 - cropY0
+            let destRect = CGRect(
+                x: zoomRect.minX + CGFloat(colStart) * cellSize,
+                y: zoomRect.maxY - CGFloat(rowStart + rowCount) * cellSize,
+                width: CGFloat(cropX1 - cropX0) * cellSize,
+                height: CGFloat(rowCount) * cellSize
+            )
+            ctx.saveGState()
+            ctx.interpolationQuality = .none
+            ctx.draw(cropped, in: destRect)
+            ctx.restoreGState()
         }
 
         // Subtle pixel grid lines
@@ -569,16 +589,23 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        let wasInside = isMouseInside
+        let prevMouse = mouseLocation
         isMouseInside = true
         mouseLocation = convert(event.locationInWindow, from: nil)
         if case .idle = state {
+            let prevHovered = hoveredWindowRect
             updateHoveredWindow()
             NSCursor.crosshair.set()
+            if !wasInside || hoveredWindowRect != prevHovered {
+                needsDisplay = true
+            } else {
+                setNeedsDisplay(loupeContainerRect(at: prevMouse).insetBy(dx: -4, dy: -4))
+                setNeedsDisplay(loupeContainerRect(at: mouseLocation).insetBy(dx: -4, dy: -4))
+            }
         } else if case .selected = state {
             updateCursorForSelectedState(at: mouseLocation)
-            if mode == .imageEditor { return }
         }
-        needsDisplay = true
     }
 
     public override func mouseDown(with event: NSEvent) {

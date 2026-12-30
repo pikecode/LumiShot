@@ -93,6 +93,19 @@ public struct BeautifyConfig: Equatable, Sendable {
 }
 
 public enum BeautifyRenderer {
+    /// Computes the exact exported pixel dimensions for `imageWidth` x `imageHeight` with `config`.
+    public static func outputPixelSize(imageWidth: Int, imageHeight: Int, config: BeautifyConfig) -> (width: Int, height: Int) {
+        let imgW = CGFloat(imageWidth)
+        let imgH = CGFloat(imageHeight)
+        guard imgW > 0, imgH > 0 else { return (0, 0) }
+        let scale = max(1.0, min(2.5, max(imgW, imgH) / 900.0))
+        let pad = (config.padding * scale).rounded()
+        let chromeH: CGFloat = config.showWindowChrome ? (32.0 * scale).rounded() : 0
+        let outW = Int((imgW + pad * 2).rounded())
+        let outH = Int((imgH + chromeH + pad * 2).rounded())
+        return (outW, outH)
+    }
+
     /// Renders a screenshot onto a stylish gradient canvas with rounded corners, soft drop shadow,
     /// and optional macOS traffic-light window header.
     public static func render(image: CGImage, config: BeautifyConfig) -> CGImage? {

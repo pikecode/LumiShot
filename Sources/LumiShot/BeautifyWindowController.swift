@@ -9,11 +9,13 @@ public final class BeautifyWindowController: NSWindowController {
     private static var openControllers: [BeautifyWindowController] = []
 
     private let sourceImage: CGImage
+    private let previewSourceImage: CGImage
+    private let isPreviewDownscaled: Bool
     private var config = BeautifyConfig()
     private var renderedImage: CGImage?
     private var renderedConfig: BeautifyConfig?
     private var renderTask: Task<Void, Never>?
-    private var renderGeneration = 0
+    private var pendingPreviewConfig: BeautifyConfig?
     private var closeObserver: NSObjectProtocol?
 
     private let previewImageView = NSImageView()
@@ -62,6 +64,13 @@ public final class BeautifyWindowController: NSWindowController {
 
     init(cgImage: CGImage, screen: NSScreen? = NSScreen.main) {
         self.sourceImage = cgImage
+        if let downscaled = Self.makePreviewSource(from: cgImage, maxSide: 1400) {
+            self.previewSourceImage = downscaled
+            self.isPreviewDownscaled = true
+        } else {
+            self.previewSourceImage = cgImage
+            self.isPreviewDownscaled = false
+        }
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let winW = min(max(720, visible.width * 0.62), min(920, visible.width * 0.9))
         let winH = min(max(540, visible.height * 0.72), min(680, visible.height * 0.88))
@@ -82,9 +91,31 @@ public final class BeautifyWindowController: NSWindowController {
         win.onSaveShortcut = { [weak self] in self?.saveRendered() }
 
         buildUI()
-        // Render first frame synchronously so the window appears populated immediately,
-        // while subsequent slider/preset changes render asynchronously without blocking UI.
-        applyRenderedImage(BeautifyRenderer.render(image: sourceImage, config: config), for: config)
+        // Render first preview frame synchronously from the capped preview source so the window
+        // opens instantaneously even for 4K/5K captures, while exports use full-resolution sourceImage.
+        let initialPreview = BeautifyRenderer.render(image: previewSourceImage, config: config)
+        applyPreviewImage(initialPreview, for: config, isFullResolution: !isPreviewDownscaled)
+    }
+
+    private static func makePreviewSource(from image: CGImage, maxSide: Int) -> CGImage? {
+        let maxDim = max(image.width, image.height)
+        guard maxDim > maxSide, maxSide > 0 else { return nil }
+        let ratio = CGFloat(maxSide) / CGFloat(maxDim)
+        let targetW = max(1, Int((CGFloat(image.width) * ratio).rounded()))
+        let targetH = max(1, Int((CGFloat(image.height) * ratio).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
     }
 
     required init?(coder: NSCoder) {
@@ -310,31 +341,40 @@ public final class BeautifyWindowController: NSWindowController {
     }
 
     private func scheduleRerender() {
-        renderGeneration += 1
-        let gen = renderGeneration
-        let targetConfig = config
-        let source = sourceImage
-        renderTask?.cancel()
-        renderTask = Task.detached(priority: .userInitiated) {
-            let out = BeautifyRenderer.render(image: source, config: targetConfig)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.renderGeneration == gen else { return }
-                self.applyRenderedImage(out, for: targetConfig)
+        pendingPreviewConfig = config
+        let outSize = BeautifyRenderer.outputPixelSize(imageWidth: sourceImage.width, imageHeight: sourceImage.height, config: config)
+        dimensionLabel.stringValue = "\(outSize.width) × \(outSize.height) px"
+
+        // Coalesce rapid slider drags onto a single in-flight render task so only the latest config renders.
+        guard renderTask == nil else { return }
+        let previewSrc = previewSourceImage
+        let fullRes = !isPreviewDownscaled
+        renderTask = Task { @MainActor [weak self] in
+            defer { self?.renderTask = nil }
+            while let self, !Task.isCancelled, let nextConfig = self.pendingPreviewConfig {
+                self.pendingPreviewConfig = nil
+                let out = await Task.detached(priority: .userInitiated) {
+                    BeautifyRenderer.render(image: previewSrc, config: nextConfig)
+                }.value
+                guard !Task.isCancelled else { return }
+                self.applyPreviewImage(out, for: nextConfig, isFullResolution: fullRes)
             }
         }
     }
 
-    private func applyRenderedImage(_ out: CGImage?, for appliedConfig: BeautifyConfig) {
+    private func applyPreviewImage(_ out: CGImage?, for appliedConfig: BeautifyConfig, isFullResolution: Bool) {
         guard let out else { return }
-        renderedImage = out
-        renderedConfig = appliedConfig
+        if isFullResolution {
+            renderedImage = out
+            renderedConfig = appliedConfig
+        }
         let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
         previewImageView.image = NSImage(
             cgImage: out,
             size: NSSize(width: CGFloat(out.width) / scale, height: CGFloat(out.height) / scale)
         )
-        dimensionLabel.stringValue = "\(out.width) × \(out.height) px"
+        let outSize = BeautifyRenderer.outputPixelSize(imageWidth: sourceImage.width, imageHeight: sourceImage.height, config: appliedConfig)
+        dimensionLabel.stringValue = "\(outSize.width) × \(outSize.height) px"
     }
 
     private func ensureLatestRenderedImage() -> CGImage? {
@@ -342,7 +382,10 @@ public final class BeautifyWindowController: NSWindowController {
             return img
         }
         let fresh = BeautifyRenderer.render(image: sourceImage, config: config)
-        applyRenderedImage(fresh, for: config)
+        if let fresh {
+            renderedImage = fresh
+            renderedConfig = config
+        }
         return fresh
     }
 

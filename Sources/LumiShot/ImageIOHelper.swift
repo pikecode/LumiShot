@@ -10,7 +10,38 @@ public enum ImageIOHelper {
     // 退出前等待截图和再次标注的异步保存完成。
     static let captureActions = DispatchGroup()
 
-    /// Copies a CGImage to the general pasteboard as a single pasteboard item containing PNG + TIFF representations.
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static var activeTIFFProvider: LazyTIFFPasteboardProvider?
+
+    private final class LazyTIFFPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+        private var pngData: Data?
+        private let logicalSize: NSSize
+
+        init(pngData: Data, logicalSize: NSSize) {
+            self.pngData = pngData
+            self.logicalSize = logicalSize
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            guard type == .tiff,
+                  let data = pngData,
+                  let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+            let nsImage = NSImage(cgImage: cgImage, size: logicalSize)
+            if let tiff = nsImage.tiffRepresentation {
+                item.setData(tiff, forType: .tiff)
+            }
+        }
+
+        func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+            pngData = nil
+            if ImageIOHelper.activeTIFFProvider === self {
+                ImageIOHelper.activeTIFFProvider = nil
+            }
+        }
+    }
+
+    /// Copies a CGImage to the general pasteboard with eager PNG + lazy on-demand TIFF.
     /// Returns the encoded PNG data so callers (e.g. CaptureHistoryManager) can reuse it without double-encoding.
     @discardableResult
     public static func copyToPasteboard(cgImage: CGImage, logicalSize: NSSize? = nil) -> Data? {
@@ -18,7 +49,6 @@ public enum ImageIOHelper {
             width: CGFloat(cgImage.width) / (NSScreen.main?.backingScaleFactor ?? 2.0),
             height: CGFloat(cgImage.height) / (NSScreen.main?.backingScaleFactor ?? 2.0)
         )
-        let nsImage = NSImage(cgImage: cgImage, size: size)
         let pngData = encodeImage(cgImage: cgImage, format: .png)
 
         let pb = NSPasteboard.general
@@ -27,11 +57,12 @@ public enum ImageIOHelper {
         let item = NSPasteboardItem()
         if let pngData = pngData {
             item.setData(pngData, forType: .png)
-        }
-        if let tiffData = nsImage.tiffRepresentation {
-            item.setData(tiffData, forType: .tiff)
+            let provider = LazyTIFFPasteboardProvider(pngData: pngData, logicalSize: size)
+            activeTIFFProvider = provider
+            item.setDataProvider(provider, forTypes: [.tiff])
         }
         if !pb.writeObjects([item]) {
+            let nsImage = NSImage(cgImage: cgImage, size: size)
             pb.writeObjects([nsImage])
         }
 
@@ -77,8 +108,7 @@ public enum ImageIOHelper {
         let orientationRaw = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
         if orientationRaw != 1,
            let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
-            let ctx = CIContext(options: [.useSoftwareRenderer: false])
-            if let oriented = ctx.createCGImage(ci, from: ci.extent) {
+            if let oriented = sharedCIContext.createCGImage(ci, from: ci.extent) {
                 return oriented
             }
         }
@@ -86,13 +116,17 @@ public enum ImageIOHelper {
     }
 
     public static func encodeImage(cgImage: CGImage, format: ImageSaveFormat, jpegQuality: CGFloat = 0.92) -> Data? {
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        switch format {
-        case .png:
-            return rep.representation(using: .png, properties: [:])
-        case .jpeg:
-            return rep.representation(using: .jpeg, properties: [.compressionFactor: jpegQuality])
+        let uti: CFString = (format == .png ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, uti, 1, nil) else {
+            return nil
         }
+        let options: CFDictionary? = format == .jpeg
+            ? ([kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary)
+            : nil
+        CGImageDestinationAddImage(dest, cgImage, options)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     @MainActor
