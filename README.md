@@ -41,9 +41,13 @@
 
 ### 方式一：Homebrew 安装（推荐）
 ```bash
+# 安装
 brew install --cask --no-quarantine pikecode/tap/lumishot
+
+# 升级
+brew upgrade --cask --no-quarantine pikecode/tap/lumishot
 ```
-安装后打开 LumiShot，在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 **LumiShot**，按下 **`Option + A` (`⌥A`)** 即可开始截图。
+> 说明：免费开源版使用本地 ad-hoc 签名，附带 `--no-quarantine` 可跳过 macOS 隔离拦截提示。安装后打开 LumiShot，在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 **LumiShot**，按下 **`Option + A` (`⌥A`)** 即可开始截图。
 
 ### 方式二：下载 `.dmg` 安装包
 1. 前往 [Releases 页面](https://github.com/pikecode/LumiShot/releases/latest) 下载 `LumiShot-*-universal.dmg`（同时支持 Apple Silicon M1–M4 与 Intel Mac，需 macOS 14.0+）。
