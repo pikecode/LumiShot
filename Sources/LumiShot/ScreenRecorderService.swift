@@ -574,7 +574,6 @@ public final class ScreenRecorderController: NSObject {
             stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
         ])
 
-        bg.layoutSubtreeIfNeeded()
         let size = bg.fittingSize
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) ?? NSScreen.main
@@ -586,8 +585,10 @@ public final class ScreenRecorderController: NSObject {
             hy = sf.maxY - size.height - 16
         }
 
+        bg.frame = NSRect(origin: .zero, size: size)
         panel.setFrame(NSRect(x: hx, y: hy, width: size.width, height: size.height), display: true)
         panel.contentView = bg
+        bg.layoutSubtreeIfNeeded()
         panel.orderFrontRegardless()
         hudPanel = panel
     }

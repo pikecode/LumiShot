@@ -34,6 +34,7 @@ public final class DelayedCaptureController {
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSVisualEffectView()
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
@@ -81,12 +82,13 @@ public final class DelayedCaptureController {
             stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
         ])
 
-        bg.layoutSubtreeIfNeeded()
         let size = bg.fittingSize
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        bg.frame = NSRect(origin: .zero, size: size)
         win.setFrame(NSRect(x: sf.midX - size.width / 2, y: sf.maxY - size.height - 18, width: size.width, height: size.height), display: true)
         win.contentView = bg
+        bg.layoutSubtreeIfNeeded()
         win.orderFrontRegardless()
         panel = win
 

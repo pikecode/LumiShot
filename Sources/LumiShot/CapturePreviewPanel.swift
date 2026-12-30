@@ -64,6 +64,7 @@ final class CapturePreviewPanel: NSPanel {
 
     private func buildUI(_ result: Result) {
         let bg = HoverTrackingEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active

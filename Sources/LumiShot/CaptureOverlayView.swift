@@ -1475,6 +1475,8 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         subToolbarContainer = subBar
         refreshSubToolbarHighlights()
         refreshHistoryButtons()
+        mainBar.setFrameSize(mainBar.fittingSize)
+        subBar.setFrameSize(subBar.fittingSize)
     }
 
     private func makeDarkGlassBar(cornerRadius: CGFloat) -> NSVisualEffectView {
@@ -1613,9 +1615,6 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             subBar.isHidden = !showSub
             return
         }
-        mainBar.layoutSubtreeIfNeeded()
-        subBar.layoutSubtreeIfNeeded()
-
         let mainSize = mainBar.fittingSize
         let subSize = subBar.fittingSize
 
@@ -1647,7 +1646,13 @@ public final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             subBar.frame = CGRect(x: sx, y: sy, width: subSize.width, height: subSize.height)
             subBar.isHidden = false
         } else {
+            subBar.setFrameSize(subSize)
             subBar.isHidden = true
+        }
+
+        mainBar.layoutSubtreeIfNeeded()
+        if showSub {
+            subBar.layoutSubtreeIfNeeded()
         }
     }
 

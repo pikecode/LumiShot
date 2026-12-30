@@ -115,6 +115,7 @@ public final class RecordingOverlayEffects {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
             let bg = NSVisualEffectView()
+            bg.appearance = NSAppearance(named: .darkAqua)
             bg.material = .hudWindow
             bg.blendingMode = .behindWindow
             bg.state = .active
@@ -143,11 +144,11 @@ public final class RecordingOverlayEffects {
 
         guard let panel = keystrokePanel, let lbl = keystrokeLabel, let bg = panel.contentView else { return }
         lbl.stringValue = text
-        bg.layoutSubtreeIfNeeded()
         let fit = bg.fittingSize
         let x = recordingRegion.midX - fit.width / 2
         let y = recordingRegion.minY + 34
         panel.setFrame(NSRect(x: x, y: y, width: fit.width, height: fit.height), display: true)
+        bg.layoutSubtreeIfNeeded()
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 

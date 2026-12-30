@@ -166,6 +166,7 @@ public final class FloatingHUDToast {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSVisualEffectView()
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
@@ -199,8 +200,8 @@ public final class FloatingHUDToast {
             stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
         ])
 
-        bg.layoutSubtreeIfNeeded()
         let fit = bg.fittingSize
+        bg.frame = NSRect(origin: .zero, size: fit)
         bg.layer?.cornerRadius = fit.height / 2
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let screenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -211,6 +212,7 @@ public final class FloatingHUDToast {
             height: fit.height
         )
         panel.contentView = bg
+        bg.layoutSubtreeIfNeeded()
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if reduceMotion {

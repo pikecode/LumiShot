@@ -165,6 +165,7 @@ public final class ScrollingCaptureController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let bg = NSVisualEffectView()
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
@@ -227,7 +228,6 @@ public final class ScrollingCaptureController {
             stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
         ])
 
-        bg.layoutSubtreeIfNeeded()
         let size = bg.fittingSize
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) ?? NSScreen.main
@@ -239,8 +239,10 @@ public final class ScrollingCaptureController {
             hy = min(rect.maxY + 14, sf.maxY - size.height - 12)
         }
 
+        bg.frame = NSRect(origin: .zero, size: size)
         panel.setFrame(NSRect(x: hx, y: hy, width: size.width, height: size.height), display: true)
         panel.contentView = bg
+        bg.layoutSubtreeIfNeeded()
         panel.orderFrontRegardless()
         hudPanel = panel
     }
@@ -467,6 +469,7 @@ private final class ScrollingSidebarPreviewPanel: NSPanel {
 
     private func buildUI() {
         let bg = NSVisualEffectView()
+        bg.appearance = NSAppearance(named: .darkAqua)
         bg.material = .hudWindow
         bg.blendingMode = .behindWindow
         bg.state = .active
