@@ -39,13 +39,19 @@
 
 ## 安装与上手
 
-### 方式一：下载 `.dmg` 安装包（推荐）
+### 方式一：Homebrew 安装（推荐）
+```bash
+brew install --cask --no-quarantine pikecode/tap/lumishot
+```
+安装后打开 LumiShot，在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 **LumiShot**，按下 **`Option + A` (`⌥A`)** 即可开始截图。
+
+### 方式二：下载 `.dmg` 安装包
 1. 前往 [Releases 页面](https://github.com/pikecode/LumiShot/releases/latest) 下载 `LumiShot-*-universal.dmg`（同时支持 Apple Silicon M1–M4 与 Intel Mac，需 macOS 14.0+）。
 2. 同时下载同名的 `.sha256` 文件，在下载目录中执行 `shasum -a 256 -c LumiShot-版本号-universal.dmg.sha256`，将「版本号」替换为下载的版本。如果结果不是 `OK`，请停止安装。
 3. 双击打开 `.dmg`，将 `LumiShot.app` 拖入右侧的「应用程序」文件夹。若首次启动时系统提示无法验证开发者或文件已损坏，请核实来源、重新下载或从源码构建。
 4. 打开后顶部菜单栏会出现相机取景框图标，按下 **`Option + A` (`⌥A`)** 即可开始截图！
 
-### 方式二：从源码本地编译
+### 方式三：从源码本地编译
 只需安装过 macOS Command Line Tools（`xcode-select --install`）：
 ```bash
 git clone https://github.com/pikecode/LumiShot.git

@@ -115,3 +115,27 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "LumiShot $TAG" \
             --notes "$NOTES"
+
+      - name: Update Homebrew Tap
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          SHA256="$(awk '{print $1}' "dist/LumiShot-${APP_VERSION}-universal.dmg.sha256")"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/pikecode/homebrew-tap.git" /tmp/homebrew-tap
+          CASK_FILE="/tmp/homebrew-tap/Casks/lumishot.rb"
+          if [[ ! -f "$CASK_FILE" ]]; then
+            echo "::error::Missing $CASK_FILE in pikecode/homebrew-tap"
+            exit 1
+          fi
+          sed -i '' "s/^  version \".*\"/  version \"${APP_VERSION}\"/" "$CASK_FILE"
+          sed -i '' "s/^  sha256 \".*\"/  sha256 \"${SHA256}\"/" "$CASK_FILE"
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/lumishot.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(lumishot): bump to ${APP_VERSION}"
+            git push
+          fi

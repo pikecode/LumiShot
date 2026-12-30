@@ -36,7 +36,13 @@
 
 ## Installation
 
-### Option 1: Download Universal `.dmg` (Recommended)
+### Option 1: Homebrew (Recommended)
+```bash
+brew install --cask --no-quarantine pikecode/tap/lumishot
+```
+Launch LumiShot, grant **Screen & System Audio Recording** permission in **System Settings → Privacy & Security**, and press **`Option + A` (`⌥A`)** to capture.
+
+### Option 2: Download Universal `.dmg`
 1. Download the latest `LumiShot-*-universal.dmg` and matching `.sha256` file from [Releases](https://github.com/pikecode/LumiShot/releases/latest) (macOS 14.0+, Apple Silicon & Intel).
 2. Verify SHA-256 before installing:
    ```bash
@@ -45,7 +51,7 @@
 3. Open the `.dmg` and drag `LumiShot.app` into your `Applications` folder.
 4. Launch LumiShot from Applications, then press **`Option + A` (`⌥A`)** to capture. Grant **Screen & System Audio Recording** permission in **System Settings → Privacy & Security** when prompted.
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 Requires macOS Command Line Tools (`xcode-select --install`):
 ```bash
 git clone https://github.com/pikecode/LumiShot.git
