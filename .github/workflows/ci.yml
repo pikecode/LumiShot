@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      use_intel:
+        description: "Use an Intel runner if Apple Silicon runners are busy"
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -10,7 +16,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-15
+    runs-on: ${{ inputs.use_intel && 'macos-15-intel' || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
